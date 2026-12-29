@@ -142,7 +142,9 @@ function getToken(interactive) {
       reject(new Error((err && err.type) || "Sign-in popup closed"));
     tokenClient.requestAccessToken({prompt});
   });
-  if (interactive) return request("consent");
+  // prompt:"" lets Google skip the consent screen once access is granted;
+  // only fall back to forced consent if that fails (e.g. first sign-in).
+  if (interactive) return request("").catch(() => request("consent"));
   return request("").catch(() => request("consent"));
 }
 
