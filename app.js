@@ -1314,17 +1314,29 @@ $("#conflict-dismiss").onclick = hideConflict;
   if (DEMO) { startDemo(); return; }
   $("#signin-screen").hidden = false;
   setStatus("Not signed in");
-  // Auto-restore after a refresh: redirect token, saved token, silent re-auth.
-  if (handleRedirectToken() || restoreToken() ||
-      localStorage.getItem(LS_SIGNED_IN)) {
-    try {
-      setStatus("Restoring sign-in…");
-      if (!accessToken) { await initTokenClient(); await silentToken(); }
-      mode = "drive";
-      await loadFromDrive();
-      return;
-    } catch (err) {
-      setStatus("Not signed in");
+  // Sign in with Google by default: redirect token, saved token, silent
+  // re-auth, then one automatic full-page redirect if still needed.
+  // Add ?manual=1 to the URL to stay on the sign-in screen instead.
+  const manual = new URLSearchParams(location.search).has("manual");
+  try {
+    setStatus("Signing in with Google…");
+    if (!handleRedirectToken() && !restoreToken()) {
+      await initTokenClient();
+      await silentToken();
+    }
+    mode = "drive";
+    await loadFromDrive();
+    return;
+  } catch (err) {
+    setStatus("Not signed in");
+    if (!manual) {
+      const last = Number(sessionStorage.getItem("met-auto-redirect") || 0);
+      if (Date.now() - last > 10 * 60 * 1000) {
+        sessionStorage.setItem("met-auto-redirect", String(Date.now()));
+        setStatus("Redirecting to Google sign-in…");
+        startRedirectAuth();
+        return;
+      }
     }
   }
   $("#demo-btn").onclick = startDemo;
