@@ -1,0 +1,1255 @@
+"use strict";
+/* Money Expense Tracker — static GitHub Pages app, Google Drive JSON store.
+   Data shape matches the Muse export: amounts in cents, credit balance
+   negative = owed, exchangeRates rate = base currency per 1 foreign unit. */
+
+const CURRENCIES = ["HKD","USD","CNY","JPY","EUR","GBP","AUD","CAD","SGD","TWD",
+  "KRW","THB","MYR","PHP","IDR","VND","INR","CHF","NZD","AED"];
+const CATEGORIES = ["Food & drink","Groceries","Transport","Housing","Utilities",
+  "Shopping","Entertainment","Health","Education","Travel","Insurance",
+  "Salary","Interest","Transfer","Card payment","Reconciliation","Other"];
+const CONFIG = window.APP_CONFIG || {};
+const DEMO = !CONFIG.GOOGLE_CLIENT_ID;
+const LS_DATA = "met-demo-data";
+const LS_FILE_ID = "met-drive-file-id";
+/* No personal records ship with this public app. First sign-in creates an
+   empty Drive file; existing records are brought in via Settings > Import
+   JSON (or inserted into the Drive file afterwards), never via the repo. */
+const EMPTY_DATA = {baseCurrency: "HKD", accounts: [], transactions: [],
+  exchangeRates: [], budgets: [], recurring: []};
+
+let state = null;          // the data object (same shape as export)
+let mode = DEMO ? "demo" : "drive";
+let driveFileId = localStorage.getItem(LS_FILE_ID) || null;
+let driveMeta = null;      // {modifiedTime, version} as last loaded/saved
+let accessToken = null;
+let tokenExpiry = 0;
+let tokenClient = null;
+let pendingSave = null;
+
+const $ = (sel) => document.querySelector(sel);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
+  (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const todayISO = () => {
+  const d = new Date();
+  return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") +
+    "-" + String(d.getDate()).padStart(2,"0");
+};
+const fmt = (cents, currency) => {
+  const v = (cents || 0) / 100;
+  try {
+    return new Intl.NumberFormat("en-HK",
+      {style:"currency", currency: currency || state.baseCurrency}).format(v);
+  } catch { return (currency || "") + " " + v.toFixed(2); }
+};
+const parseMoney = (str) => {
+  const v = parseFloat(String(str).replace(/,/g, ""));
+  return Number.isFinite(v) ? Math.round(v * 100) : NaN;
+};
+const nextId = (rows) => rows.reduce((m, r) => Math.max(m, r.id || 0), 0) + 1;
+const accountById = (id) => state.accounts.find((a) => a.id === id);
+const setStatus = (msg) => { $("#sync-status").textContent = msg; };
+
+function normalizeState(raw) {
+  const s = JSON.parse(JSON.stringify(raw || {}));
+  s.baseCurrency = s.baseCurrency || "HKD";
+  s.accounts = s.accounts || [];
+  s.transactions = s.transactions || [];
+  s.exchangeRates = s.exchangeRates || [];
+  s.budgets = s.budgets || [];
+  s.recurring = s.recurring || [];
+  recomputeBalances(s);
+  return s;
+}
+
+/* Balances are derived: opening + transactions. Kept in balanceCents so the
+   stored JSON stays compatible with the Muse app/export shape. */
+function recomputeBalances(s) {
+  for (const a of s.accounts) a.balanceCents = a.openingBalanceCents || 0;
+  const byId = Object.fromEntries(s.accounts.map((a) => [a.id, a]));
+  for (const t of s.transactions) {
+    const acc = byId[t.accountId];
+    if (!acc) continue;
+    if (t.kind === "expense") acc.balanceCents -= t.amountCents;
+    else if (t.kind === "income") acc.balanceCents += t.amountCents;
+    else if (t.kind === "adjustment") acc.balanceCents += t.amountCents; // signed
+    else if (t.kind === "transfer") {
+      acc.balanceCents -= t.amountCents;
+      const counter = byId[t.counterAccountId];
+      if (counter) counter.balanceCents += (t.counterAmountCents ?? t.amountCents);
+    }
+  }
+}
+
+/* Rate: base currency per 1 unit of `currency`. null if unknown. */
+function rateToBase(currency) {
+  if (currency === state.baseCurrency) return 1;
+  const rows = state.exchangeRates
+    .filter((r) => r.currency === currency && r.baseCurrency === state.baseCurrency)
+    .sort((a, b) => String(b.asOfDate).localeCompare(String(a.asOfDate)));
+  return rows.length ? rows[0].rate : null;
+}
+function toBaseCents(cents, currency) {
+  const r = rateToBase(currency);
+  return r === null ? null : Math.round(cents * r);
+}
+function missingRateCurrencies() {
+  const used = new Set(state.accounts.map((a) => a.currency));
+  return [...used].filter((c) => rateToBase(c) === null);
+}
+
+/* ---------------- persistence: demo / Drive ---------------- */
+
+function saveDemo() {
+  localStorage.setItem(LS_DATA, JSON.stringify(state));
+  setStatus("Demo mode · saved in this browser " + new Date().toLocaleTimeString());
+}
+
+function initTokenClient() {
+  return new Promise((resolve, reject) => {
+    const tryInit = () => {
+      if (window.google && google.accounts && google.accounts.oauth2) {
+        tokenClient = google.accounts.oauth2.initTokenClient({
+          client_id: CONFIG.GOOGLE_CLIENT_ID,
+          scope: "https://www.googleapis.com/auth/drive.file",
+          callback: () => {},
+          error_callback: () => {}
+        });
+        resolve();
+      } else if (Date.now() - start > 10000) {
+        reject(new Error("Google Identity Services failed to load."));
+      } else setTimeout(tryInit, 150);
+    };
+    const start = Date.now();
+    tryInit();
+  });
+}
+
+/* Get a valid access token. Tries silently first, falls back to interactive. */
+function getToken(interactive) {
+  if (accessToken && Date.now() < tokenExpiry - 60000) {
+    return Promise.resolve(accessToken);
+  }
+  const request = (prompt) => new Promise((resolve, reject) => {
+    tokenClient.callback = (resp) => {
+      if (resp && resp.access_token) {
+        accessToken = resp.access_token;
+        tokenExpiry = Date.now() + (resp.expires_in || 3600) * 1000;
+        resolve(accessToken);
+      } else reject(new Error((resp && resp.error) || "Sign-in failed"));
+    };
+    tokenClient.error_callback = (err) =>
+      reject(new Error((err && err.type) || "Sign-in popup closed"));
+    tokenClient.requestAccessToken({prompt});
+  });
+  if (interactive) return request("consent");
+  return request("").catch(() => request("consent"));
+}
+
+async function driveFetch(url, options = {}, retry = true) {
+  const token = await getToken(false);
+  const resp = await fetch(url, {
+    ...options,
+    headers: {...(options.headers || {}), Authorization: "Bearer " + token}
+  });
+  if (resp.status === 401 && retry) {
+    accessToken = null; tokenExpiry = 0;
+    await getToken(true);           // silent failed already; go interactive
+    return driveFetch(url, options, false);
+  }
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => "");
+    throw new Error("Drive API " + resp.status + ": " + text.slice(0, 200));
+  }
+  return resp;
+}
+
+const DRIVE_API = "https://www.googleapis.com/drive/v3";
+const DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3";
+
+async function findDataFile() {
+  const q = encodeURIComponent(
+    "name = '" + CONFIG.DATA_FILE_NAME.replace(/'/g, "\\'") + "' and trashed = false");
+  const resp = await driveFetch(
+    DRIVE_API + "/files?q=" + q + "&fields=files(id,name,modifiedTime,version)");
+  const data = await resp.json();
+  return (data.files || [])[0] || null;
+}
+
+async function downloadDataFile(fileId) {
+  const resp = await driveFetch(DRIVE_API + "/files/" + fileId + "?alt=media");
+  return resp.json();
+}
+
+async function createDataFile(seed) {
+  const boundary = "met-" + Math.random().toString(36).slice(2);
+  const body =
+    "--" + boundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" +
+    JSON.stringify({name: CONFIG.DATA_FILE_NAME, mimeType: "application/json"}) +
+    "\r\n--" + boundary + "\r\nContent-Type: application/json\r\n\r\n" +
+    JSON.stringify(seed, null, 2) +
+    "\r\n--" + boundary + "--";
+  const resp = await driveFetch(
+    DRIVE_UPLOAD + "/files?uploadType=multipart&fields=id,modifiedTime,version",
+    {method: "POST",
+     headers: {"Content-Type": "multipart/related; boundary=" + boundary},
+     body});
+  return resp.json();
+}
+
+async function fetchMeta(fileId) {
+  const resp = await driveFetch(
+    DRIVE_API + "/files/" + fileId + "?fields=id,modifiedTime,version");
+  return resp.json();
+}
+
+/* Save to Drive, checking first whether someone else (e.g. Muse inserting a
+   transaction) changed the file since we loaded it. */
+async function saveToDrive(force = false) {
+  if (!driveFileId) throw new Error("No Drive file yet — sign in first.");
+  if (!force && driveMeta) {
+    const meta = await fetchMeta(driveFileId);
+    if (String(meta.version) !== String(driveMeta.version) ||
+        meta.modifiedTime !== driveMeta.modifiedTime) {
+      showConflict(meta);
+      setStatus("⚠ Drive file changed elsewhere — not saved yet");
+      return false;
+    }
+  }
+  recomputeBalances(state);
+  const resp = await driveFetch(
+    DRIVE_UPLOAD + "/files/" + driveFileId +
+      "?uploadType=media&fields=id,modifiedTime,version",
+    {method: "PATCH",
+     headers: {"Content-Type": "application/json"},
+     body: JSON.stringify(state, null, 2)});
+  driveMeta = await resp.json();
+  hideConflict();
+  setStatus("Saved to Drive " + new Date().toLocaleTimeString());
+  return true;
+}
+
+function showConflict(meta) {
+  $("#conflict-text").textContent =
+    "The Drive data file changed since you loaded it (modified " +
+    new Date(meta.modifiedTime).toLocaleString() +
+    "). Reload to see the newer records, or overwrite with your copy.";
+  $("#conflict-banner").hidden = false;
+}
+function hideConflict() { $("#conflict-banner").hidden = true; }
+
+/* Persist after every mutation; debounced for Drive. */
+function persist() {
+  recomputeBalances(state);
+  renderAll();
+  if (mode === "demo") { saveDemo(); return; }
+  setStatus("Saving…");
+  clearTimeout(pendingSave);
+  pendingSave = setTimeout(() => {
+    saveToDrive().catch((e) => setStatus("Save failed: " + e.message));
+  }, 600);
+}
+
+async function loadFromDrive() {
+  setStatus("Loading from Drive…");
+  let file = await findDataFile();
+  if (!file) {
+    setStatus("First sign-in: creating " + CONFIG.DATA_FILE_NAME + " in Drive…");
+    const created = await createDataFile(normalizeState(EMPTY_DATA));
+    driveFileId = created.id;
+    driveMeta = created;
+    state = normalizeState(EMPTY_DATA);
+  } else {
+    driveFileId = file.id;
+    driveMeta = file;
+    state = normalizeState(await downloadDataFile(file.id));
+  }
+  localStorage.setItem(LS_FILE_ID, driveFileId);
+  hideConflict();
+  setStatus("Loaded from Drive " + new Date().toLocaleTimeString());
+  showApp();
+}
+
+/* ---------------- rendering ---------------- */
+
+function monthKey(dateStr) { return String(dateStr).slice(0, 7); }
+function txBaseCents(t) {
+  if (t.baseCurrency === state.baseCurrency && t.baseAmountCents != null) {
+    return t.baseAmountCents;
+  }
+  const acc = accountById(t.accountId);
+  return toBaseCents(t.amountCents, acc ? acc.currency : state.baseCurrency) || 0;
+}
+
+function renderOverview() {
+  let assets = 0, owed = 0, net = 0;
+  for (const a of state.accounts) {
+    const base = toBaseCents(a.balanceCents, a.currency);
+    if (base === null) continue;
+    net += base;
+    if (a.type === "credit") owed += -Math.min(base, 0);
+    else assets += base;
+  }
+  const mk = monthKey(todayISO());
+  let income = 0, expense = 0;
+  for (const t of state.transactions) {
+    if (monthKey(t.date) !== mk) continue;
+    if (t.kind === "income") income += txBaseCents(t);
+    if (t.kind === "expense") expense += txBaseCents(t);
+  }
+  const missing = missingRateCurrencies();
+  $("#tab-overview").innerHTML = `
+    ${missing.length ? `<p class="error">Missing exchange rate for
+      ${missing.map(esc).join(", ")} — totals exclude those accounts.
+      Add rates in Settings.</p>` : ""}
+    <div class="cards">
+      <div class="card"><div class="label">Net position</div>
+        <div class="value ${net < 0 ? "neg" : ""}">${fmt(net)}</div>
+        <div class="sub">base ${esc(state.baseCurrency)}</div></div>
+      <div class="card"><div class="label">Assets (cash + bank)</div>
+        <div class="value">${fmt(assets)}</div></div>
+      <div class="card"><div class="label">Card amounts owed</div>
+        <div class="value ${owed ? "neg" : ""}">${fmt(owed)}</div></div>
+      <div class="card"><div class="label">This month</div>
+        <div class="value">${fmt(income - expense)}</div>
+        <div class="sub">in ${fmt(income)} · out ${fmt(expense)}</div></div>
+    </div>
+    <h2>Accounts</h2>
+    ${state.accounts.map(accountRow).join("") || '<p class="empty">No accounts yet.</p>'}`;
+}
+
+function accountRow(a) {
+  const base = toBaseCents(a.balanceCents, a.currency);
+  const owedNote = a.type === "credit" && a.balanceCents < 0 ? " owed" : "";
+  const extra = [
+    a.type,
+    a.creditLimitCents != null ? "limit " + fmt(a.creditLimitCents, a.currency) : "",
+    a.statementDay ? "statement day " + a.statementDay : "",
+    a.dueDay ? "due day " + a.dueDay : "",
+    a.lastReconciledDate ? "reconciled " + a.lastReconciledDate : ""
+  ].filter(Boolean).join(" · ");
+  return `<div class="row">
+    <div class="grow"><div class="title">${esc(a.name)}</div>
+      <div class="meta">${esc(extra)}</div></div>
+    <div class="amount ${a.balanceCents < 0 ? "neg" : ""}">
+      ${fmt(Math.abs(a.balanceCents), a.currency)}${owedNote}
+      ${base !== null && a.currency !== state.baseCurrency
+        ? `<div class="meta">≈ ${fmt(base)}</div>` : ""}
+    </div>
+    <button class="small" data-action="reconcile" data-id="${a.id}" type="button">Balance</button>
+    <button class="small" data-action="edit-account" data-id="${a.id}" type="button">Edit</button>
+    <button class="small danger" data-action="delete-account" data-id="${a.id}" type="button">Delete</button>
+  </div>`;
+}
+
+function renderAccounts() {
+  $("#account-list").innerHTML =
+    state.accounts.map(accountRow).join("") || '<p class="empty">No accounts yet.</p>';
+}
+
+function txRow(t) {
+  const acc = accountById(t.accountId);
+  const counter = accountById(t.counterAccountId);
+  const sign = t.kind === "income" ? "+" :
+    t.kind === "adjustment" ? (t.amountCents >= 0 ? "+" : "−") : "−";
+  const cls = t.kind === "income" || (t.kind === "adjustment" && t.amountCents >= 0)
+    ? "pos" : t.kind === "transfer" ? "" : "neg";
+  const orig = t.currency && acc && t.currency !== acc.currency
+    ? ` · orig ${fmt(t.originalAmountCents, t.currency)} @ ${t.rateToAccount}` : "";
+  const dest = t.kind === "transfer" && counter
+    ? ` → ${esc(counter.name)} ${fmt(t.counterAmountCents ?? t.amountCents, counter.currency)}` : "";
+  return `<div class="row">
+    <div class="grow">
+      <div class="title">${esc(t.category)}${t.note ? " — " + esc(t.note) : ""}</div>
+      <div class="meta">${esc(t.date)} · ${esc(acc ? acc.name : "?")} · ${esc(t.kind)}${dest}${esc(orig)}</div>
+    </div>
+    <div class="amount ${cls}">${sign}${fmt(Math.abs(t.amountCents), acc ? acc.currency : state.baseCurrency)}
+      ${acc && acc.currency !== state.baseCurrency
+        ? `<div class="meta">≈ ${fmt(txBaseCents(t))}</div>` : ""}
+    </div>
+    <button class="small" data-action="edit-tx" data-id="${t.id}" type="button">Edit</button>
+    <button class="small danger" data-action="delete-tx" data-id="${t.id}" type="button">Delete</button>
+  </div>`;
+}
+
+function renderTransactions() {
+  const q = ($("#tx-search").value || "").toLowerCase();
+  const accFilter = $("#tx-filter-account").value;
+  const rows = [...state.transactions]
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)) || b.id - a.id)
+    .filter((t) => !accFilter || t.accountId === Number(accFilter))
+    .filter((t) => !q || (t.category + " " + (t.note || "")).toLowerCase().includes(q));
+  $("#tx-list").innerHTML = rows.map(txRow).join("") ||
+    '<p class="empty">No transactions.</p>';
+  const sel = $("#tx-filter-account");
+  const current = sel.value;
+  sel.innerHTML = '<option value="">All accounts</option>' + state.accounts
+    .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+  sel.value = current;
+}
+
+function renderReports() {
+  const input = $("#report-month");
+  if (!input.value) input.value = monthKey(todayISO());
+  const mk = input.value;
+  const txs = state.transactions.filter((t) => monthKey(t.date) === mk);
+  let income = 0, expense = 0;
+  const byCategory = {}, byAccount = {};
+  for (const t of txs) {
+    const base = txBaseCents(t);
+    if (t.kind === "income") income += base;
+    if (t.kind === "expense") {
+      expense += base;
+      byCategory[t.category] = (byCategory[t.category] || 0) + base;
+    }
+    if (t.kind === "income" || t.kind === "expense") {
+      const a = byAccount[t.accountId] || (byAccount[t.accountId] = {in: 0, out: 0});
+      if (t.kind === "income") a.in += base; else a.out += base;
+    }
+  }
+  const catRows = Object.entries(byCategory).sort((a, b) => b[1] - a[1]);
+  const maxCat = Math.max(1, ...catRows.map(([, v]) => v));
+  // Last 6 months summary
+  const months = [];
+  const now = new Date();
+  for (let i = 5; i >= 0; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const key = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+    let mi = 0, me = 0;
+    for (const t of state.transactions) {
+      if (monthKey(t.date) !== key) continue;
+      if (t.kind === "income") mi += txBaseCents(t);
+      if (t.kind === "expense") me += txBaseCents(t);
+    }
+    months.push({key, mi, me});
+  }
+  $("#report-body").innerHTML = `
+    <div class="cards">
+      <div class="card"><div class="label">Spent</div><div class="value">${fmt(expense)}</div></div>
+      <div class="card"><div class="label">Income</div><div class="value">${fmt(income)}</div></div>
+      <div class="card"><div class="label">Saved</div>
+        <div class="value ${income - expense < 0 ? "neg" : "pos"}">${fmt(income - expense)}</div></div>
+    </div>
+    <h2>Spending by category (${esc(mk)})</h2>
+    ${catRows.map(([cat, v]) => `<div class="bar-row">
+        <div>${esc(cat)}</div>
+        <div class="bar-track"><div class="bar-fill" style="width:${(v / maxCat * 100).toFixed(1)}%"></div></div>
+        <div style="text-align:right">${fmt(v)}</div></div>`).join("")
+      || '<p class="empty">No expenses this month.</p>'}
+    <h2>By account (${esc(mk)}, base currency)</h2>
+    <table><tr><th>Account</th><th>In</th><th>Out</th><th>Net</th></tr>
+    ${Object.entries(byAccount).map(([id, v]) => {
+      const a = accountById(Number(id));
+      return `<tr><td>${esc(a ? a.name : id)}</td><td>${fmt(v.in)}</td>
+        <td>${fmt(v.out)}</td><td>${fmt(v.in - v.out)}</td></tr>`;
+    }).join("") || '<tr><td colspan="4">No activity</td></tr>'}
+    </table>
+    <h2>Last 6 months</h2>
+    <table><tr><th>Month</th><th>Income</th><th>Spent</th><th>Saved</th></tr>
+    ${months.map((m) => `<tr><td>${m.key}</td><td>${fmt(m.mi)}</td>
+      <td>${fmt(m.me)}</td><td>${fmt(m.mi - m.me)}</td></tr>`).join("")}
+    </table>`;
+}
+
+function renderBudgets() {
+  const mk = monthKey(todayISO());
+  const spent = {};
+  for (const t of state.transactions) {
+    if (t.kind === "expense" && monthKey(t.date) === mk) {
+      spent[t.category] = (spent[t.category] || 0) + txBaseCents(t);
+    }
+  }
+  $("#budget-list").innerHTML = state.budgets.map((b) => {
+    const used = spent[b.category] || 0;
+    const pct = b.monthlyLimitCents ? used / b.monthlyLimitCents * 100 : 0;
+    return `<div class="row"><div class="grow">
+        <div class="title">${esc(b.category)}</div>
+        <div class="bar-track" style="margin-top:.4rem">
+          <div class="bar-fill ${pct > 100 ? "over" : ""}"
+               style="width:${Math.min(100, pct).toFixed(1)}%"></div></div>
+        <div class="meta">${fmt(used)} of ${fmt(b.monthlyLimitCents)} this month (${pct.toFixed(0)}%)</div>
+      </div>
+      <button class="small" data-action="edit-budget" data-id="${b.id}" type="button">Edit</button>
+      <button class="small danger" data-action="delete-budget" data-id="${b.id}" type="button">Delete</button>
+    </div>`;
+  }).join("") || '<p class="empty">No budgets yet. Limits are in base currency, per month.</p>';
+}
+
+function recurringOccurrences(item, fromISO, toISO) {
+  const dates = [];
+  let d = new Date(item.nextDate + "T00:00:00");
+  const end = new Date(toISO + "T00:00:00");
+  let guard = 0;
+  while (d <= end && guard++ < 500) {
+    const iso = d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") +
+      "-" + String(d.getDate()).padStart(2,"0");
+    if (iso >= fromISO) dates.push(iso);
+    if (item.frequency === "weekly") d.setDate(d.getDate() + 7);
+    else if (item.frequency === "yearly") d.setFullYear(d.getFullYear() + 1);
+    else d.setMonth(d.getMonth() + 1);
+  }
+  return dates;
+}
+
+function renderForecast() {
+  const today = todayISO();
+  const now = new Date();
+  const mk = monthKey(today);
+  let spentMTD = 0, incomeMTD = 0;
+  for (const t of state.transactions) {
+    if (monthKey(t.date) !== mk) continue;
+    if (t.kind === "expense") spentMTD += txBaseCents(t);
+    if (t.kind === "income") incomeMTD += txBaseCents(t);
+  }
+  const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+  const pace = Math.round(spentMTD / now.getDate() * daysInMonth);
+  let net = 0;
+  for (const a of state.accounts) net += toBaseCents(a.balanceCents, a.currency) || 0;
+  const horizons = [30, 60, 90].map((days) => {
+    const end = new Date(now); end.setDate(end.getDate() + days);
+    const endISO = end.getFullYear() + "-" + String(end.getMonth()+1).padStart(2,"0") +
+      "-" + String(end.getDate()).padStart(2,"0");
+    let delta = 0;
+    for (const item of state.recurring) {
+      if (item.active === false) continue;
+      const base = toBaseCents(item.amountCents, item.currency) || 0;
+      const count = recurringOccurrences(item, today, endISO).length;
+      delta += (item.kind === "income" ? base : -base) * count;
+    }
+    return {days, delta, projected: net + delta};
+  });
+  $("#forecast-body").innerHTML = `
+    <div class="cards">
+      <div class="card"><div class="label">Month-end spend at current pace</div>
+        <div class="value">${fmt(pace)}</div>
+        <div class="sub">${fmt(spentMTD)} spent in ${now.getDate()} of ${daysInMonth} days</div></div>
+      ${horizons.map((h) => `<div class="card">
+        <div class="label">Net position in ${h.days} days (recurring only)</div>
+        <div class="value ${h.projected < 0 ? "neg" : ""}">${fmt(h.projected)}</div>
+        <div class="sub">${h.delta >= 0 ? "+" : "−"}${fmt(Math.abs(h.delta))} from recurring items</div></div>`).join("")}
+    </div>
+    <h2>Recurring items</h2>`;
+  $("#recurring-list").innerHTML = state.recurring.map((r) => {
+    const acc = accountById(r.accountId);
+    return `<div class="row"><div class="grow">
+        <div class="title">${esc(r.name)}</div>
+        <div class="meta">${esc(r.kind)} · ${esc(r.frequency)} · next ${esc(r.nextDate)}
+          · ${esc(acc ? acc.name : "")} · ${esc(r.category || "")}
+          ${r.active === false ? " · paused" : ""}</div></div>
+      <div class="amount ${r.kind === "income" ? "pos" : "neg"}">
+        ${r.kind === "income" ? "+" : "−"}${fmt(r.amountCents, r.currency)}</div>
+      <button class="small" data-action="edit-recurring" data-id="${r.id}" type="button">Edit</button>
+      <button class="small danger" data-action="delete-recurring" data-id="${r.id}" type="button">Delete</button>
+    </div>`;
+  }).join("") || '<p class="empty">No recurring items. Add salary, rent, subscriptions…</p>';
+}
+
+function renderSettings() {
+  const sel = $("#base-currency");
+  sel.innerHTML = CURRENCIES.map((c) =>
+    `<option ${c === state.baseCurrency ? "selected" : ""}>${c}</option>`).join("");
+  $("#rate-list").innerHTML = state.exchangeRates
+    .slice().sort((a, b) => a.currency.localeCompare(b.currency))
+    .map((r) => `<div class="row"><div class="grow">
+        <div class="title">1 ${esc(r.currency)} = ${r.rate} ${esc(r.baseCurrency)}</div>
+        <div class="meta">as of ${esc(r.asOfDate)}</div></div>
+      <button class="small danger" data-action="delete-rate" data-id="${r.id}" type="button">Delete</button>
+    </div>`).join("") || '<p class="empty">No rates yet.</p>';
+  $("#storage-info").textContent = mode === "demo"
+    ? "Demo mode: data in this browser's localStorage only."
+    : "Drive file: " + CONFIG.DATA_FILE_NAME +
+      (driveMeta ? " · last synced version " + driveMeta.version : "");
+  $("#reload-btn").disabled = mode === "demo";
+}
+
+function renderAll() {
+  if (!state) return;
+  renderOverview(); renderTransactions(); renderAccounts();
+  renderReports(); renderBudgets(); renderForecast(); renderSettings();
+}
+
+/* ---------------- forms ---------------- */
+
+/* fields: [{name,label,type,value,options,step,required,hint}] type:
+   text|number|date|month|select|textarea|checkbox ; datalist via list attr */
+function openForm(title, fields, onSubmit) {
+  $("#form-title").textContent = title;
+  $("#form-error").textContent = "";
+  $("#form-fields").innerHTML = fields.map((f) => {
+    if (f.type === "select") {
+      return `<label>${esc(f.label)}<select name="${f.name}">
+        ${f.options.map((o) => {
+          const v = typeof o === "object" ? o.value : o;
+          const label = typeof o === "object" ? o.label : o;
+          return `<option value="${esc(v)}" ${String(v) === String(f.value) ? "selected" : ""}>${esc(label)}</option>`;
+        }).join("")}</select></label>`;
+    }
+    if (f.type === "checkbox") {
+      return `<label><input type="checkbox" name="${f.name}" ${f.value ? "checked" : ""}>
+        ${esc(f.label)}</label>`;
+    }
+    if (f.type === "textarea") {
+      return `<label>${esc(f.label)}<textarea name="${f.name}" rows="2">${esc(f.value || "")}</textarea></label>`;
+    }
+    return `<label>${esc(f.label)}${f.hint ? ` <span class="hint">${esc(f.hint)}</span>` : ""}
+      <input name="${f.name}" type="${f.type || "text"}"
+        value="${esc(f.value ?? "")}" ${f.step ? `step="${f.step}"` : ""}
+        ${f.list ? `list="${f.list}"` : ""} ${f.required ? "required" : ""}></label>`;
+  }).join("") +
+    `<datalist id="category-list">${CATEGORIES.map((c) => `<option value="${esc(c)}">`).join("")}</datalist>`;
+  const dialog = $("#form-dialog");
+  const form = $("#form");
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const data = Object.fromEntries(new FormData(form).entries());
+    try {
+      onSubmit(data);
+      dialog.close();
+    } catch (err) {
+      $("#form-error").textContent = err.message;
+    }
+  };
+  $("#form-cancel").onclick = () => dialog.close();
+  dialog.showModal();
+}
+
+const accountOptions = (selected) => state.accounts.map((a) =>
+  ({value: a.id, label: a.name + " (" + a.currency + ")"}));
+const currencyOptions = () => CURRENCIES.slice();
+
+function txForm(existing) {
+  const t = existing || {kind: "expense", date: todayISO(), category: "Other",
+    accountId: state.accounts[0] && state.accounts[0].id};
+  const acc = accountById(t.accountId) || state.accounts[0];
+  openForm(existing ? "Edit transaction" : "Add transaction", [
+    {name: "kind", label: "Kind", type: "select", value: t.kind,
+     options: ["expense", "income", "transfer"]},
+    {name: "accountId", label: "Account (from, for transfer)", type: "select",
+     value: t.accountId, options: accountOptions()},
+    {name: "counterAccountId", label: "To account (transfer / card payment only)",
+     type: "select", value: t.counterAccountId ?? "",
+     options: [{value: "", label: "—"}, ...accountOptions()]},
+    {name: "amount", label: "Amount (in entered currency)", type: "number",
+     step: "0.01", required: true,
+     value: t.originalAmountCents != null ? (t.originalAmountCents / 100) : ""},
+    {name: "currency", label: "Entered currency", type: "select",
+     value: t.currency || (acc && acc.currency) || state.baseCurrency,
+     options: currencyOptions()},
+    {name: "rateToAccount", label: "Rate: 1 entered = ? account currency (blank = auto from rates)",
+     type: "number", step: "any", value: t.rateToAccount && t.currency !== (acc && acc.currency) ? t.rateToAccount : ""},
+    {name: "counterAmount", label: "Amount arriving in destination currency (transfer; blank = same)",
+     type: "number", step: "0.01",
+     value: t.counterAmountCents != null ? t.counterAmountCents / 100 : ""},
+    {name: "category", label: "Category", value: t.category, list: "category-list"},
+    {name: "date", label: "Date", type: "date", value: t.date, required: true},
+    {name: "note", label: "Note", value: t.note || ""}
+  ], (d) => {
+    const account = accountById(Number(d.accountId));
+    if (!account) throw new Error("Choose an account first (add one in Accounts).");
+    const originalAmountCents = parseMoney(d.amount);
+    if (!(originalAmountCents > 0)) throw new Error("Amount must be positive.");
+    const entered = d.currency;
+    let rateToAccount = parseFloat(d.rateToAccount);
+    if (!Number.isFinite(rateToAccount) || rateToAccount <= 0) {
+      if (entered === account.currency) rateToAccount = 1;
+      else {
+        const rIn = rateToBase(entered), rAcc = rateToBase(account.currency);
+        if (rIn === null || rAcc === null) {
+          throw new Error("No exchange rate for " + entered + " or " +
+            account.currency + " — enter a rate manually or add one in Settings.");
+        }
+        rateToAccount = rIn / rAcc;
+      }
+    }
+    const amountCents = Math.round(originalAmountCents * rateToAccount);
+    const rBase = rateToBase(entered);
+    const baseAmountCents = rBase === null
+      ? Math.round(amountCents * (rateToBase(account.currency) || 1))
+      : Math.round(originalAmountCents * rBase);
+    let counterAccountId = null, counterAmountCents = null;
+    if (d.kind === "transfer") {
+      counterAccountId = Number(d.counterAccountId) || null;
+      if (!counterAccountId || counterAccountId === account.id) {
+        throw new Error("Transfer needs a different destination account.");
+      }
+      counterAmountCents = d.counterAmount
+        ? parseMoney(d.counterAmount) : amountCents;
+      if (!(counterAmountCents > 0)) throw new Error("Destination amount must be positive.");
+    }
+    const record = {
+      id: existing ? existing.id : nextId(state.transactions),
+      accountId: account.id, kind: d.kind, amountCents,
+      originalAmountCents, currency: entered, rateToAccount,
+      rateToBase: rBase ?? 1, rateDate: d.date,
+      baseAmountCents, baseCurrency: state.baseCurrency,
+      counterAccountId, counterAmountCents,
+      category: d.category || "Other", date: d.date, note: d.note || ""
+    };
+    if (existing) Object.assign(existing, record);
+    else state.transactions.push(record);
+    persist();
+  });
+}
+
+function accountForm(existing) {
+  const a = existing || {type: "bank", currency: state.baseCurrency,
+    openingBalanceCents: 0};
+  openForm(existing ? "Edit account" : "Add account", [
+    {name: "name", label: "Name", value: a.name || "", required: true},
+    {name: "type", label: "Type", type: "select", value: a.type,
+     options: ["cash", "bank", "credit"]},
+    {name: "currency", label: "Currency", type: "select", value: a.currency,
+     options: currencyOptions()},
+    {name: "opening", label: "Opening balance (credit: negative = amount owed)",
+     type: "number", step: "0.01", value: (a.openingBalanceCents || 0) / 100},
+    {name: "creditLimit", label: "Credit limit (optional)", type: "number",
+     step: "0.01", value: a.creditLimitCents != null ? a.creditLimitCents / 100 : ""},
+    {name: "statementDay", label: "Statement day 1–31 (optional)", type: "number",
+     value: a.statementDay ?? ""},
+    {name: "dueDay", label: "Payment due day 1–31 (optional)", type: "number",
+     value: a.dueDay ?? ""}
+  ], (d) => {
+    if (!d.name.trim()) throw new Error("Name is required.");
+    const day = (v) => {
+      const n = parseInt(v, 10);
+      return Number.isInteger(n) && n >= 1 && n <= 31 ? n : null;
+    };
+    const record = {
+      id: existing ? existing.id : nextId(state.accounts),
+      name: d.name.trim(), type: d.type, currency: d.currency,
+      openingBalanceCents: parseMoney(d.opening) || 0,
+      balanceCents: 0,
+      creditLimitCents: d.creditLimit ? parseMoney(d.creditLimit) : null,
+      statementDay: day(d.statementDay), dueDay: day(d.dueDay),
+      lastReconciledDate: existing ? existing.lastReconciledDate : null
+    };
+    if (existing) Object.assign(existing, record);
+    else state.accounts.push(record);
+    persist();
+  });
+}
+
+function reconcileForm(account) {
+  openForm("Balance " + account.name, [
+    {name: "statement", label: "Statement balance in " + account.currency +
+       " (credit: negative = owed; app shows " +
+       fmt(account.balanceCents, account.currency) + ")",
+     type: "number", step: "0.01", required: true,
+     value: account.balanceCents / 100},
+    {name: "date", label: "Date", type: "date", value: todayISO(), required: true}
+  ], (d) => {
+    const statementCents = parseMoney(d.statement);
+    if (!Number.isFinite(statementCents)) throw new Error("Enter the statement balance.");
+    const diff = statementCents - account.balanceCents;
+    account.lastReconciledDate = d.date;
+    if (diff !== 0) {
+      state.transactions.push({
+        id: nextId(state.transactions), accountId: account.id,
+        kind: "adjustment", amountCents: diff, // signed
+        originalAmountCents: Math.abs(diff), currency: account.currency,
+        rateToAccount: 1, rateToBase: rateToBase(account.currency) ?? 1,
+        rateDate: d.date,
+        baseAmountCents: Math.abs(toBaseCents(diff, account.currency) ?? diff),
+        baseCurrency: state.baseCurrency,
+        counterAccountId: null, counterAmountCents: null,
+        category: "Reconciliation", date: d.date,
+        note: "Balancing adjustment to statement " + fmt(statementCents, account.currency)
+      });
+    }
+    persist();
+  });
+}
+
+function budgetForm(existing) {
+  const b = existing || {category: "Food & drink", monthlyLimitCents: 0};
+  openForm(existing ? "Edit budget" : "Add budget", [
+    {name: "category", label: "Category", value: b.category, list: "category-list"},
+    {name: "limit", label: "Monthly limit (" + state.baseCurrency + ")",
+     type: "number", step: "0.01", required: true,
+     value: b.monthlyLimitCents ? b.monthlyLimitCents / 100 : ""}
+  ], (d) => {
+    const limit = parseMoney(d.limit);
+    if (!(limit > 0)) throw new Error("Limit must be positive.");
+    const record = {id: existing ? existing.id : nextId(state.budgets),
+      category: d.category || "Other", monthlyLimitCents: limit};
+    if (existing) Object.assign(existing, record);
+    else state.budgets.push(record);
+    persist();
+  });
+}
+
+function recurringForm(existing) {
+  const r = existing || {kind: "expense", frequency: "monthly",
+    currency: state.baseCurrency, nextDate: todayISO(), category: "Other",
+    accountId: state.accounts[0] && state.accounts[0].id, active: true};
+  openForm(existing ? "Edit recurring item" : "Add recurring item", [
+    {name: "name", label: "Name", value: r.name || "", required: true},
+    {name: "kind", label: "Kind", type: "select", value: r.kind,
+     options: ["expense", "income"]},
+    {name: "amount", label: "Amount", type: "number", step: "0.01",
+     required: true, value: r.amountCents ? r.amountCents / 100 : ""},
+    {name: "currency", label: "Currency", type: "select", value: r.currency,
+     options: currencyOptions()},
+    {name: "accountId", label: "Account", type: "select", value: r.accountId,
+     options: accountOptions()},
+    {name: "category", label: "Category", value: r.category, list: "category-list"},
+    {name: "frequency", label: "Frequency", type: "select", value: r.frequency,
+     options: ["weekly", "monthly", "yearly"]},
+    {name: "nextDate", label: "Next date", type: "date", value: r.nextDate, required: true},
+    {name: "active", label: "Active", type: "checkbox", value: r.active !== false}
+  ], (d) => {
+    const amountCents = parseMoney(d.amount);
+    if (!(amountCents > 0)) throw new Error("Amount must be positive.");
+    const record = {
+      id: existing ? existing.id : nextId(state.recurring),
+      name: d.name.trim(), kind: d.kind, amountCents, currency: d.currency,
+      accountId: Number(d.accountId), category: d.category || "Other",
+      frequency: d.frequency, nextDate: d.nextDate, active: !!d.active
+    };
+    if (existing) Object.assign(existing, record);
+    else state.recurring.push(record);
+    persist();
+  });
+}
+
+function rateForm() {
+  openForm("Add / update exchange rate", [
+    {name: "currency", label: "Foreign currency", type: "select",
+     value: "USD", options: currencyOptions()},
+    {name: "rate", label: "1 unit = ? " + state.baseCurrency, type: "number",
+     step: "any", required: true},
+    {name: "asOfDate", label: "As of date", type: "date",
+     value: todayISO(), required: true}
+  ], (d) => {
+    const rate = parseFloat(d.rate);
+    if (!(rate > 0)) throw new Error("Rate must be positive.");
+    if (d.currency === state.baseCurrency) {
+      throw new Error("Base currency rate is always 1.");
+    }
+    const existing = state.exchangeRates.find((r) =>
+      r.currency === d.currency && r.baseCurrency === state.baseCurrency &&
+      r.asOfDate === d.asOfDate);
+    if (existing) existing.rate = rate;
+    else state.exchangeRates.push({
+      id: nextId(state.exchangeRates), currency: d.currency,
+      baseCurrency: state.baseCurrency, rate, asOfDate: d.asOfDate});
+    persist();
+  });
+}
+
+/* ---------------- CSV import ----------------
+   Old records may arrive as CSV from another app/bank. Import appends to
+   current data (never wipes), creates missing accounts, and skips exact
+   duplicates. Headers are auto-detected in English or Chinese. */
+/* csv-import:start (pure helpers, unit-tested under node) */
+
+function parseCSV(text) {
+  const src = String(text ?? "").replace(/^\uFEFF/, "");
+  // Detect delimiter from the first line (outside quotes): , ; or tab.
+  let delim = ",", best = -1;
+  const firstLine = src.split(/\r\n|\r|\n/, 1)[0] || "";
+  for (const cand of [",", ";", "\t"]) {
+    let count = 0, inQ = false;
+    for (const ch of firstLine) {
+      if (ch === '"') inQ = !inQ;
+      else if (ch === cand && !inQ) count++;
+    }
+    if (count > best) { best = count; delim = cand; }
+  }
+  const rows = [];
+  let row = [], field = "", inQuotes = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') { field += '"'; i++; }
+        else inQuotes = false;
+      } else field += ch;
+    } else if (ch === '"' && field === "") {
+      inQuotes = true;
+    } else if (ch === delim) {
+      row.push(field); field = "";
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && src[i + 1] === "\n") i++;
+      row.push(field); field = "";
+      rows.push(row); row = [];
+    } else field += ch;
+  }
+  if (field !== "" || row.length) { row.push(field); rows.push(row); }
+  return rows.filter((r) => r.some((c) => String(c).trim() !== ""));
+}
+
+const CSV_HEADER_ALIASES = {
+  date: ["date", "transactiondate", "txndate", "日期", "交易日期", "記賬日期", "记账日期"],
+  amount: ["amount", "value", "total", "金額", "金额", "交易金額", "交易金额", "總額", "总额"],
+  expenseAmount: ["expense", "expenseamount", "支出", "支出金額", "支出金额", "花費", "花费"],
+  incomeAmount: ["income", "incomeamount", "收入", "收入金額", "收入金额"],
+  debit: ["debit", "withdrawal", "moneyout", "借方", "支出款項", "提款", "扣賬", "扣账"],
+  credit: ["credit", "deposit", "moneyin", "貸方", "贷方", "存入", "入賬", "入账", "存款"],
+  category: ["category", "分類", "分类", "類別", "类别"],
+  account: ["account", "accountname", "賬戶", "帐户", "帳戶", "账户", "戶口", "户头", "戶頭"],
+  counterAccount: ["toaccount", "destinationaccount", "counteraccount",
+    "對方賬戶", "对方账户", "轉入賬戶", "转入账户", "目標賬戶", "目标账户"],
+  note: ["note", "notes", "description", "memo", "remark", "remarks",
+    "備註", "备注", "描述", "說明", "说明", "摘要", "詳情", "详情"],
+  payee: ["payee", "merchant", "商戶", "商户", "收款人", "付款人"],
+  type: ["type", "kind", "transactiontype", "類型", "类型", "種類", "种类",
+    "收支類型", "收支类型", "交易類型", "交易类型"],
+  currency: ["currency", "貨幣", "货币", "幣種", "币种"]
+};
+
+function normalizeCsvHeader(h) {
+  return String(h ?? "").replace(/^\uFEFF/, "").trim().toLowerCase()
+    .replace(/[\s_\-./()（）:：]+/g, "");
+}
+
+/* Returns {field: columnIndex} or throws listing the headers found. */
+function detectCsvColumns(headerRow) {
+  const cols = {};
+  headerRow.forEach((h, i) => {
+    const norm = normalizeCsvHeader(h);
+    if (!norm) return;
+    for (const [field, aliases] of Object.entries(CSV_HEADER_ALIASES)) {
+      if (cols[field] === undefined && aliases.includes(norm)) {
+        cols[field] = i;
+        break;
+      }
+    }
+  });
+  const hasAmount = ["amount", "expenseAmount", "incomeAmount", "debit", "credit"]
+    .some((f) => cols[f] !== undefined);
+  if (cols.date === undefined || !hasAmount) {
+    throw new Error("Unrecognized CSV headers: " +
+      headerRow.map((h) => String(h).trim()).filter(Boolean).join(" | ") +
+      ". Need at least a date column (date/日期) and an amount column " +
+      "(amount/金額, or 支出/收入, or debit/credit).");
+  }
+  return cols;
+}
+
+/* Signed cents or null. Handles $/HK$/codes, commas, (1,234.50), 1234- . */
+function parseCsvAmount(cell) {
+  let s = String(cell ?? "").trim()
+    .replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+    .replace(/．/g, ".").replace(/，/g, ",");
+  if (!s || s === "-" || s === "—") return null;
+  let negative = false;
+  if (/^\(.*\)$/.test(s)) { negative = true; s = s.slice(1, -1); }
+  if (/-\s*$/.test(s)) { negative = true; s = s.replace(/-\s*$/, ""); }
+  s = s.replace(/^(HK\$|US\$|AU\$|NT\$|RMB|CNY|HKD|USD|JPY|EUR|GBP|[$€£¥￥])\s*/i, "")
+       .replace(/\s*(HKD|USD|CNY|JPY|EUR|GBP|AUD|CAD|SGD|TWD|KRW|THB|元|圓|円)$/i, "")
+       .replace(/,/g, "").replace(/\s+/g, "");
+  if (/^-/.test(s)) { negative = true; s = s.slice(1); }
+  if (/^\+/.test(s)) s = s.slice(1);
+  if (!/^\d*(\.\d*)?$/.test(s) || s === "" || s === ".") return null;
+  const cents = Math.round(parseFloat(s) * 100);
+  return negative ? -cents : cents;
+}
+
+/* YYYY-MM-DD / YYYY/MM/DD / DD/MM/YYYY / DD-MM-YYYY (+ optional time) -> ISO. */
+function parseCsvDate(cell) {
+  const s = String(cell ?? "").trim();
+  const m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/) ||
+            s.match(/^(\d{4})(\d{2})(\d{2})(?:\D|$)/);
+  let y, mo, d;
+  if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; }
+  else {
+    const m2 = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4}|\d{2})(?:\D|$)/);
+    if (!m2) return null;
+    d = +m2[1]; mo = +m2[2]; y = +m2[3];
+    if (y < 100) y += 2000;
+  }
+  if (y < 1900 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 ||
+      dt.getUTCDate() !== d) return null;
+  return y + "-" + String(mo).padStart(2, "0") + "-" + String(d).padStart(2, "0");
+}
+
+function parseCsvKind(cell) {
+  const s = String(cell ?? "").trim().toLowerCase();
+  if (!s) return null;
+  if (["expense", "exp", "debit", "out", "支出", "消費", "消费", "花費", "花费"].includes(s)) return "expense";
+  if (["income", "inc", "credit", "in", "收入", "入賬", "入账", "存入"].includes(s)) return "income";
+  if (["transfer", "轉賬", "转帐", "轉帳", "转账", "轉移", "转移", "調撥", "调拨"].includes(s)) return "transfer";
+  return "unknown";
+}
+
+function parseCsvCurrency(cell) {
+  const s = String(cell ?? "").trim().toUpperCase();
+  if (!s) return null;
+  if (s === "HK$" || s === "港幣" || s === "港币") return "HKD";
+  if (s === "US$" || s === "美元") return "USD";
+  if (s === "RMB" || s === "人民幣" || s === "人民币") return "CNY";
+  if (s === "日圓" || s === "日元" || s === "円") return "JPY";
+  const code = s.match(/[A-Z]{3}/);
+  return code ? code[0] : null;
+}
+
+/* Append CSV rows to `data` (mutated). Returns summary counts.
+   rateLookup(currency) -> base-per-unit rate or null (1 for base). */
+function importCsvRows(data, rows, rateLookup) {
+  if (!rows.length) throw new Error("CSV file is empty.");
+  const cols = detectCsvColumns(rows[0]);
+  const summary = {imported: 0, skippedDuplicates: 0, failed: 0, createdAccounts: []};
+  const cell = (row, field) =>
+    cols[field] === undefined ? "" : String(row[cols[field]] ?? "").trim();
+
+  const findOrCreateAccount = (name, currency) => {
+    const clean = (name || "").trim() || "Imported";
+    let acc = data.accounts.find((a) =>
+      a.name.trim().toLowerCase() === clean.toLowerCase());
+    if (!acc) {
+      acc = {id: nextId(data.accounts), name: clean, type: "bank",
+        currency: currency || data.baseCurrency, openingBalanceCents: 0,
+        balanceCents: 0, creditLimitCents: null, statementDay: null,
+        dueDay: null, lastReconciledDate: null};
+      data.accounts.push(acc);
+      summary.createdAccounts.push(clean);
+    }
+    return acc;
+  };
+
+  const dupKey = (date, accountId, amountCents, category, note) =>
+    [date, accountId, amountCents, category, note].join("|");
+  const seen = new Set(data.transactions.map((t) =>
+    dupKey(t.date, t.accountId, t.amountCents, t.category, t.note || "")));
+
+  for (const row of rows.slice(1)) {
+    try {
+      const date = parseCsvDate(cell(row, "date"));
+      if (!date) { summary.failed++; continue; }
+
+      // Resolve kind + signed amount from whichever columns exist.
+      let kind = parseCsvKind(cell(row, "type"));
+      if (kind === "unknown") { summary.failed++; continue; }
+      let signed = null;
+      const debit = parseCsvAmount(cell(row, "debit"));
+      const credit = parseCsvAmount(cell(row, "credit"));
+      const expCol = parseCsvAmount(cell(row, "expenseAmount"));
+      const incCol = parseCsvAmount(cell(row, "incomeAmount"));
+      if (debit !== null && debit !== 0) { signed = -Math.abs(debit); kind = kind || "expense"; }
+      else if (credit !== null && credit !== 0) { signed = Math.abs(credit); kind = kind || "income"; }
+      else if (expCol !== null && expCol !== 0) { signed = -Math.abs(expCol); kind = kind || "expense"; }
+      else if (incCol !== null && incCol !== 0) { signed = Math.abs(incCol); kind = kind || "income"; }
+      else {
+        signed = parseCsvAmount(cell(row, "amount"));
+        if (signed === null || signed === 0) { summary.failed++; continue; }
+        kind = kind || (signed < 0 ? "expense" : "income");
+      }
+      if (signed === null || signed === 0) { summary.failed++; continue; }
+      const originalAmountCents = Math.abs(signed);
+
+      const rowCurrency = parseCsvCurrency(cell(row, "currency"));
+      const account = findOrCreateAccount(cell(row, "account"), rowCurrency);
+      const entered = rowCurrency || account.currency;
+
+      // Convert entered -> account currency using stored rates if needed.
+      let rateToAccount = 1;
+      if (entered !== account.currency) {
+        const rIn = rateLookup(entered), rAcc = rateLookup(account.currency);
+        if (rIn === null || rAcc === null) { summary.failed++; continue; }
+        rateToAccount = rIn / rAcc;
+      }
+      const amountCents = Math.round(originalAmountCents * rateToAccount);
+      const rBase = rateLookup(entered);
+      const baseAmountCents = rBase !== null
+        ? Math.round(originalAmountCents * rBase)
+        : Math.round(amountCents * (rateLookup(account.currency) ?? 1));
+
+      const category = cell(row, "category") || "Other";
+      const noteParts = [cell(row, "payee"), cell(row, "note")].filter(Boolean);
+      const note = [...new Set(noteParts)].join(" — ");
+
+      let counterAccountId = null, counterAmountCents = null;
+      if (kind === "transfer") {
+        const counterName = cell(row, "counterAccount");
+        if (!counterName ||
+            counterName.toLowerCase() === account.name.toLowerCase()) {
+          summary.failed++; continue;
+        }
+        const counter = findOrCreateAccount(counterName, entered);
+        counterAccountId = counter.id;
+        if (counter.currency === entered) counterAmountCents = originalAmountCents;
+        else if (counter.currency === account.currency) counterAmountCents = amountCents;
+        else {
+          const rCounter = rateLookup(counter.currency);
+          if (rBase === null || rCounter === null) { summary.failed++; continue; }
+          counterAmountCents = Math.round(baseAmountCents / rCounter);
+        }
+      }
+
+      const key = dupKey(date, account.id, amountCents, category, note);
+      if (seen.has(key)) { summary.skippedDuplicates++; continue; }
+      seen.add(key);
+
+      data.transactions.push({
+        id: nextId(data.transactions), accountId: account.id, kind,
+        amountCents, originalAmountCents, currency: entered, rateToAccount,
+        rateToBase: rBase ?? 1, rateDate: date, baseAmountCents,
+        baseCurrency: data.baseCurrency, counterAccountId, counterAmountCents,
+        category, date, note
+      });
+      summary.imported++;
+    } catch {
+      summary.failed++;
+    }
+  }
+  return summary;
+}
+/* csv-import:end */
+
+function importCsvText(text) {
+  const summary = importCsvRows(state, parseCSV(text), rateToBase);
+  persist();
+  const lines = [
+    "CSV import finished:",
+    "Imported: " + summary.imported,
+    "Skipped duplicates: " + summary.skippedDuplicates,
+    "Failed rows: " + summary.failed
+  ];
+  if (summary.createdAccounts.length) {
+    lines.push("Created accounts: " + summary.createdAccounts.join(", "));
+  }
+  alert(lines.join("\n"));
+  setStatus("CSV imported: " + summary.imported + " records");
+}
+
+async function handleImportFile(file) {
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const isCsv = /\.csv$/i.test(file.name) ||
+      !/^\s*[{[]/.test(text.replace(/^\uFEFF/, ""));
+    if (isCsv) { importCsvText(text); return; }
+    const raw = JSON.parse(text);
+    if (!Array.isArray(raw.accounts) || !Array.isArray(raw.transactions)) {
+      throw new Error("Not a Money Expense Tracker export (missing accounts/transactions).");
+    }
+    if (!confirm("Replace current data with the imported file?")) return;
+    state = normalizeState(raw);
+    persist();
+    setStatus("Imported " + file.name);
+  } catch (err) {
+    alert("Import failed: " + err.message);
+  }
+}
+
+/* ---------------- wiring ---------------- */
+
+function showApp() {
+  $("#signin-screen").hidden = true;
+  $("#app").hidden = false;
+  $("#demo-banner").hidden = mode !== "demo";
+  renderAll();
+}
+
+function startDemo() {
+  mode = "demo";
+  const saved = localStorage.getItem(LS_DATA);
+  state = normalizeState(saved ? JSON.parse(saved) : EMPTY_DATA);
+  setStatus("Demo mode · data in this browser only");
+  showApp();
+}
+
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-action]");
+  if (!btn || !state) return;
+  const id = Number(btn.dataset.id);
+  const action = btn.dataset.action;
+  const confirmDelete = (what) => confirm("Delete this " + what + "?");
+  if (action === "edit-tx") txForm(state.transactions.find((t) => t.id === id));
+  else if (action === "delete-tx" && confirmDelete("transaction")) {
+    state.transactions = state.transactions.filter((t) => t.id !== id); persist();
+  } else if (action === "edit-account") accountForm(accountById(id));
+  else if (action === "reconcile") reconcileForm(accountById(id));
+  else if (action === "delete-account") {
+    if (state.transactions.some((t) => t.accountId === id || t.counterAccountId === id)) {
+      alert("This account has transactions — delete or move them first.");
+    } else if (confirmDelete("account")) {
+      state.accounts = state.accounts.filter((a) => a.id !== id); persist();
+    }
+  } else if (action === "edit-budget") {
+    budgetForm(state.budgets.find((b) => b.id === id));
+  } else if (action === "delete-budget" && confirmDelete("budget")) {
+    state.budgets = state.budgets.filter((b) => b.id !== id); persist();
+  } else if (action === "edit-recurring") {
+    recurringForm(state.recurring.find((r) => r.id === id));
+  } else if (action === "delete-recurring" && confirmDelete("recurring item")) {
+    state.recurring = state.recurring.filter((r) => r.id !== id); persist();
+  } else if (action === "delete-rate" && confirmDelete("rate")) {
+    state.exchangeRates = state.exchangeRates.filter((r) => r.id !== id); persist();
+  }
+});
+
+$("#tabs").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-tab]");
+  if (!btn) return;
+  document.querySelectorAll("#tabs button").forEach((b) =>
+    b.classList.toggle("active", b === btn));
+  document.querySelectorAll(".tab").forEach((s) =>
+    s.classList.toggle("active", s.id === "tab-" + btn.dataset.tab));
+});
+$("#add-tx-btn").onclick = () => txForm(null);
+$("#add-account-btn").onclick = () => accountForm(null);
+$("#add-budget-btn").onclick = () => budgetForm(null);
+$("#add-recurring-btn").onclick = () => recurringForm(null);
+$("#add-rate-btn").onclick = () => rateForm();
+$("#tx-search").oninput = renderTransactions;
+$("#tx-filter-account").onchange = renderTransactions;
+$("#report-month").onchange = renderReports;
+$("#base-currency").onchange = (e) => { state.baseCurrency = e.target.value; persist(); };
+
+$("#export-btn").onclick = () => {
+  const blob = new Blob([JSON.stringify(
+    {exportedAt: new Date().toISOString(), app: "Money Expense Tracker", ...state},
+    null, 2)], {type: "application/json"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "money-expense-tracker-export.json";
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+$("#import-file").onchange = async (e) => {
+  await handleImportFile(e.target.files[0]);
+  e.target.value = "";
+};
+$("#import-csv-file").onchange = async (e) => {
+  await handleImportFile(e.target.files[0]);
+  e.target.value = "";
+};
+$("#save-btn").onclick = () => {
+  if (mode === "demo") { saveDemo(); return; }
+  saveToDrive().catch((err) => setStatus("Save failed: " + err.message));
+};
+$("#reload-btn").onclick = () => {
+  if (mode !== "demo") loadFromDrive().catch((err) =>
+    setStatus("Reload failed: " + err.message));
+};
+$("#conflict-reload").onclick = () =>
+  loadFromDrive().catch((err) => setStatus("Reload failed: " + err.message));
+$("#conflict-overwrite").onclick = () =>
+  saveToDrive(true).catch((err) => setStatus("Save failed: " + err.message));
+$("#conflict-dismiss").onclick = hideConflict;
+
+/* ---------------- init ---------------- */
+
+(async function init() {
+  $("#data-file-name").textContent = CONFIG.DATA_FILE_NAME || "";
+  if (DEMO) { startDemo(); return; }
+  $("#signin-screen").hidden = false;
+  setStatus("Not signed in");
+  $("#demo-btn").onclick = startDemo;
+  $("#signin-btn").onclick = async () => {
+    $("#signin-error").textContent = "";
+    try {
+      await initTokenClient();
+      await getToken(true);
+      mode = "drive";
+      await loadFromDrive();
+    } catch (err) {
+      $("#signin-error").textContent = err.message;
+      setStatus("Sign-in failed");
+    }
+  };
+})();

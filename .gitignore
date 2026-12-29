@@ -1,0 +1,6 @@
+# Personal financial data must never enter this public repo.
+seed.js
+seed*.js
+*-data.json
+*-export.json
+money-expense-tracker-data.json

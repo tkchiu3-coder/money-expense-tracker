@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Money Expense Tracker</title>
+<link rel="stylesheet" href="styles.css">
+<script src="https://accounts.google.com/gsi/client" async defer></script>
+</head>
+<body>
+<header>
+  <h1>Money Expense Tracker</h1>
+  <div id="sync-status" class="sync-status">Loading…</div>
+</header>
+
+<div id="demo-banner" class="banner" hidden>
+  Demo mode — set GOOGLE_CLIENT_ID in config.js to sync with Google Drive.
+  Data is stored only in this browser.
+</div>
+<div id="conflict-banner" class="banner warn" hidden>
+  <span id="conflict-text"></span>
+  <button id="conflict-reload" type="button">Reload from Drive</button>
+  <button id="conflict-overwrite" type="button">Overwrite anyway</button>
+  <button id="conflict-dismiss" type="button">Decide later</button>
+</div>
+
+<section id="signin-screen" hidden>
+  <p>Your data lives in a single JSON file in your Google Drive
+     (<code id="data-file-name"></code>). Sign in to load it; on first
+     sign-in an empty file is created; bring existing records in via
+     Settings &gt; Import JSON / CSV. No personal data is bundled with this app.</p>
+  <button id="signin-btn" type="button" class="primary">Sign in with Google</button>
+  <button id="demo-btn" type="button">Use local demo instead</button>
+  <p id="signin-error" class="error"></p>
+</section>
+
+<main id="app" hidden>
+  <nav id="tabs" role="tablist">
+    <button data-tab="overview" class="active" type="button">Overview</button>
+    <button data-tab="transactions" type="button">Transactions</button>
+    <button data-tab="accounts" type="button">Accounts</button>
+    <button data-tab="reports" type="button">Reports</button>
+    <button data-tab="budgets" type="button">Budgets</button>
+    <button data-tab="forecast" type="button">Forecast</button>
+    <button data-tab="settings" type="button">Settings</button>
+  </nav>
+
+  <section id="tab-overview" class="tab active"></section>
+
+  <section id="tab-transactions" class="tab">
+    <div class="toolbar">
+      <button id="add-tx-btn" type="button" class="primary">+ Add transaction</button>
+      <input id="tx-search" type="search" placeholder="Search note / category">
+      <select id="tx-filter-account"><option value="">All accounts</option></select>
+    </div>
+    <div id="tx-list"></div>
+  </section>
+
+  <section id="tab-accounts" class="tab">
+    <div class="toolbar">
+      <button id="add-account-btn" type="button" class="primary">+ Add account</button>
+    </div>
+    <div id="account-list"></div>
+  </section>
+
+  <section id="tab-reports" class="tab">
+    <div class="toolbar">
+      <label>Month <input id="report-month" type="month"></label>
+    </div>
+    <div id="report-body"></div>
+  </section>
+
+  <section id="tab-budgets" class="tab">
+    <div class="toolbar">
+      <button id="add-budget-btn" type="button" class="primary">+ Add budget</button>
+    </div>
+    <div id="budget-list"></div>
+  </section>
+
+  <section id="tab-forecast" class="tab">
+    <div class="toolbar">
+      <button id="add-recurring-btn" type="button" class="primary">+ Add recurring item</button>
+    </div>
+    <div id="forecast-body"></div>
+    <div id="recurring-list"></div>
+  </section>
+
+  <section id="tab-settings" class="tab">
+    <h2>Currencies &amp; rates</h2>
+    <p class="hint">Rates are manual: 1 unit of foreign currency = rate × base currency.</p>
+    <div class="toolbar">
+      <label>Base currency <select id="base-currency"></select></label>
+      <button id="add-rate-btn" type="button">+ Add / update rate</button>
+    </div>
+    <div id="rate-list"></div>
+    <h2>Data</h2>
+    <div class="toolbar">
+      <button id="export-btn" type="button">Export JSON</button>
+      <label class="file-btn">Import JSON
+        <input id="import-file" type="file" accept="application/json,.json,text/csv,.csv" hidden>
+      </label>
+      <label class="file-btn">Import CSV
+        <input id="import-csv-file" type="file" accept="text/csv,.csv" hidden>
+      </label>
+      <button id="reload-btn" type="button">Reload from Drive</button>
+      <button id="save-btn" type="button">Save now</button>
+    </div>
+    <p class="hint">Import JSON replaces all data. Import CSV appends
+      transactions (English/Chinese headers auto-detected, missing accounts
+      created, exact duplicates skipped).</p>
+    <p class="hint" id="storage-info"></p>
+  </section>
+</main>
+
+<dialog id="form-dialog">
+  <form id="form" method="dialog">
+    <h2 id="form-title"></h2>
+    <div id="form-fields"></div>
+    <p id="form-error" class="error"></p>
+    <div class="dialog-actions">
+      <button id="form-cancel" type="button">Cancel</button>
+      <button id="form-submit" type="submit" class="primary">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
