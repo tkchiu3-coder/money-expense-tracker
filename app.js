@@ -2107,6 +2107,9 @@ $("#tabs").addEventListener("click", (e) => {
     b.classList.toggle("active", b === btn));
   document.querySelectorAll(".tab").forEach((s) =>
     s.classList.toggle("active", s.id === "tab-" + btn.dataset.tab));
+  // The category filter only applies to Transactions; hide the bar on
+  // other tabs. Hiding keeps the selected value for when you return.
+  $("#category-bar").hidden = btn.dataset.tab !== "transactions";
 });
 $("#add-tx-btn").onclick = () => txForm(null);
 $("#add-account-btn").onclick = () => accountForm(null);

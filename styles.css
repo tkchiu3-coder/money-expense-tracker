@@ -70,6 +70,7 @@ nav#tabs button.active { background: var(--accent); color: var(--accent-text); b
 .day-group-header .meta { color: var(--muted); font-size: .82rem; }
 .day-group-header .day-totals { color: var(--muted); font-size: .88rem; white-space: nowrap; }
 .toolbar { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: 1rem 0; }
+.toolbar[hidden] { display: none; }
 button, .file-btn {
   border: 1px solid var(--border); background: var(--card); color: var(--text);
   padding: .5rem .9rem; border-radius: 8px; cursor: pointer; font-size: .95rem;
