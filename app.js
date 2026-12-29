@@ -1022,7 +1022,6 @@ function accountRow(a) {
       ${base !== null && a.currency !== state.baseCurrency
         ? `<div class="meta">≈ ${fmt(base)}</div>` : ""}
     </div>
-    <button class="small" data-action="reconcile" data-id="${a.id}" type="button">Balance</button>
     <button class="small" data-action="edit-account" data-id="${a.id}" type="button">Edit</button>
     <button class="small danger" data-action="delete-account" data-id="${a.id}" type="button">Delete</button>
   </div>`;
@@ -1054,7 +1053,6 @@ function accountMonthRow(a, mk, isCurrent) {
     <div class="amount ${endCents < 0 ? "neg" : ""}">
       ${fmt(endCents, a.currency)}</div>
     <div class="account-actions">
-      <button class="small" data-action="reconcile" data-id="${a.id}" type="button">Balance</button>
       <button class="small" data-action="edit-account" data-id="${a.id}" type="button">Edit</button>
       <button class="small danger" data-action="delete-account" data-id="${a.id}" type="button">Delete</button>
     </div>
