@@ -952,6 +952,13 @@ function overviewAccountsHtml() {
     overviewArchivedExpanded.has(type));
   let html = `<div class="row overview-accounts-head"><div class="grow">
     <div class="title">Accounts</div></div>
+    <label class="switch-label"
+      title="Protected mode: accounts cannot be edited or deleted here">
+      <span>Protected</span>
+      <span class="switch"><input id="overview-protected" type="checkbox"
+        ${overviewProtected ? "checked" : ""}>
+      <span class="slider" aria-hidden="true"></span></span>
+    </label>
     ${anyArchived ? `<button class="small" type="button"
       data-action="toggle-all-archived">${allExpanded
         ? "Collapse all" : "Expand all"}</button>` : ""}</div>`;
@@ -1013,12 +1020,18 @@ function renderOverview() {
 
 /* Item rows: click/tap = edit (or open-register in Accounts),
    swipe/drag left = delete. No Edit/Delete buttons. */
-function swipeWrap(inner, clickAction, deleteAction, id, label, grid) {
+/* Overview protected mode: ON by default on load and whenever the
+   Overview tab is entered; while on, Overview account rows cannot
+   be edited (click) or deleted (swipe). Archived expand/collapse
+   still works. Accounts/Register behavior is unaffected. */
+let overviewProtected = true;
+function swipeWrap(inner, clickAction, deleteAction, id, label, grid,
+    noDelete) {
   return `<div class="swipe-wrap${grid ? " grid" : ""}" tabindex="0"
     role="button" data-action="${clickAction}" data-delete-action="${deleteAction}"
     data-id="${id}" aria-label="${esc(label)} — activate to ${
       clickAction === "open-register" ? "open register" : "edit"
-    }, swipe left to delete">
+    }${noDelete ? " (protected: delete disabled)" : ", swipe left to delete"}">
     <div class="swipe-bg" aria-hidden="true">Delete</div>${inner}</div>`;
 }
 
@@ -1039,7 +1052,8 @@ function accountRow(a) {
       ${base !== null && a.currency !== state.baseCurrency
         ? `<div class="meta">≈ ${fmt(base)}</div>` : ""}
     </div>
-  </div>`, "edit-account", "delete-account", a.id, a.name);
+  </div>`, "edit-account", "delete-account", a.id, a.name, false,
+    overviewProtected);
 }
 
 /* Accounts tab row for a selected month: Begin (opening + earlier
@@ -1710,12 +1724,13 @@ function renderAll() {
 
 /* fields: [{name,label,type,value,options,step,required,hint}] type:
    text|number|date|month|select|textarea|checkbox ; datalist via list attr */
-function openForm(title, fields, onSubmit) {
+function openForm(title, fields, onSubmit, onOpen) {
   $("#form-title").textContent = title;
   $("#form-error").textContent = "";
-  $("#form-fields").innerHTML = fields.map((f) => {
+  const fieldHtml = (f) => {
+    const attrs = ` data-field="${f.name}"${f.hidden ? " hidden" : ""}`;
     if (f.type === "select") {
-      return `<label>${esc(f.label)}<select name="${f.name}">
+      return `<label${attrs}>${esc(f.label)}<select name="${f.name}">
         ${f.options.map((o) => {
           const v = typeof o === "object" ? o.value : o;
           const label = typeof o === "object" ? o.label : o;
@@ -1723,17 +1738,30 @@ function openForm(title, fields, onSubmit) {
         }).join("")}</select></label>`;
     }
     if (f.type === "checkbox") {
-      return `<label><input type="checkbox" name="${f.name}" ${f.value ? "checked" : ""}>
+      return `<label${attrs}><input type="checkbox" name="${f.name}" ${f.value ? "checked" : ""}>
         ${esc(f.label)}</label>`;
     }
     if (f.type === "textarea") {
-      return `<label>${esc(f.label)}<textarea name="${f.name}" rows="2">${esc(f.value || "")}</textarea></label>`;
+      return `<label${attrs}>${esc(f.label)}<textarea name="${f.name}" rows="2">${esc(f.value || "")}</textarea></label>`;
     }
-    return `<label>${esc(f.label)}${f.hint ? ` <span class="hint">${esc(f.hint)}</span>` : ""}
+    return `<label${attrs}>${esc(f.label)}${f.hint ? ` <span class="hint">${esc(f.hint)}</span>` : ""}
       <input name="${f.name}" type="${f.type || "text"}"
         value="${esc(f.value ?? "")}" ${f.step ? `step="${f.step}"` : ""}
         ${f.list ? `list="${f.list}"` : ""} ${f.required ? "required" : ""}></label>`;
-  }).join("") +
+  };
+  // Consecutive fields sharing rowGroup render on one row.
+  let fieldsHtml = "";
+  for (let i = 0; i < fields.length; i++) {
+    const f = fields[i];
+    if (f.rowGroup) {
+      const group = [f];
+      while (i + 1 < fields.length && fields[i + 1].rowGroup === f.rowGroup) {
+        group.push(fields[++i]);
+      }
+      fieldsHtml += `<div class="form-row">${group.map(fieldHtml).join("")}</div>`;
+    } else fieldsHtml += fieldHtml(f);
+  }
+  $("#form-fields").innerHTML = fieldsHtml +
     `<datalist id="category-list">${knownCategories().map((c) => `<option value="${esc(c)}">`).join("")}</datalist>`;
   const dialog = $("#form-dialog");
   const form = $("#form");
@@ -1749,6 +1777,7 @@ function openForm(title, fields, onSubmit) {
   };
   $("#form-cancel").onclick = () => dialog.close();
   dialog.showModal();
+  if (onOpen) onOpen(form);
 }
 
 const accountOptions = (selected) => state.accounts.map((a) =>
@@ -1759,27 +1788,32 @@ function txForm(existing) {
   const t = existing || {kind: "expense", date: todayISO(), category: "Other",
     accountId: state.accounts[0] && state.accounts[0].id};
   const acc = accountById(t.accountId) || state.accounts[0];
+  const enteredCurrency = t.currency || (acc && acc.currency) ||
+    state.baseCurrency;
   openForm(existing ? "Edit transaction" : "Add transaction", [
-    {name: "kind", label: "Kind", type: "select", value: t.kind,
+    {name: "kind", label: "Type", type: "select", value: t.kind,
      options: ["expense", "income", "transfer"]},
-    {name: "accountId", label: "Account (from, for transfer)", type: "select",
-     value: t.accountId, options: accountOptions()},
-    {name: "counterAccountId", label: "To account (transfer / card payment only)",
-     type: "select", value: t.counterAccountId ?? "",
-     options: [{value: "", label: "—"}, ...accountOptions()]},
-    {name: "amount", label: "Amount (in entered currency)", type: "number",
-     step: "0.01", required: true,
+    {name: "date", label: "Date", type: "date", value: t.date, required: true},
+    {name: "currency", label: "Currency", type: "select",
+     value: enteredCurrency, options: currencyOptions(),
+     rowGroup: "currency-amount"},
+    {name: "amount", label: "Amount", type: "number",
+     step: "0.01", required: true, rowGroup: "currency-amount",
      value: t.originalAmountCents != null ? (t.originalAmountCents / 100) : ""},
-    {name: "currency", label: "Entered currency", type: "select",
-     value: t.currency || (acc && acc.currency) || state.baseCurrency,
-     options: currencyOptions()},
     {name: "rateToAccount", label: "Rate: 1 entered = ? account currency (blank = auto from rates)",
-     type: "number", step: "any", value: t.rateToAccount && t.currency !== (acc && acc.currency) ? t.rateToAccount : ""},
-    {name: "counterAmount", label: "Amount arriving in destination currency (transfer; blank = same)",
-     type: "number", step: "0.01",
+     type: "number", step: "any",
+     hidden: enteredCurrency === state.baseCurrency,
+     value: t.rateToAccount && t.currency !== (acc && acc.currency) ? t.rateToAccount : ""},
+    {name: "accountId", label: "Account", type: "select",
+     value: t.accountId, options: accountOptions()},
+    {name: "counterAccountId", label: "To account",
+     type: "select", value: t.counterAccountId ?? "",
+     hidden: t.kind !== "transfer",
+     options: [{value: "", label: "—"}, ...accountOptions()]},
+    {name: "counterAmount", label: "Amount arriving in destination currency (blank = same)",
+     type: "number", step: "0.01", hidden: t.kind !== "transfer",
      value: t.counterAmountCents != null ? t.counterAmountCents / 100 : ""},
     {name: "category", label: "Category", value: t.category, list: "category-list"},
-    {name: "date", label: "Date", type: "date", value: t.date, required: true},
     {name: "note", label: "Note", value: t.note || ""}
   ], async (d) => {
     const account = accountById(Number(d.accountId));
@@ -1837,6 +1871,24 @@ function txForm(existing) {
     if (!existing) state.nextTransactionId++;
     setSharedMonth(targetMonth);
     persist(affected);
+  }, (form) => {
+    const show = (name, visible) => {
+      const el = form.querySelector(`[data-field="${name}"]`);
+      if (el) el.hidden = !visible;
+    };
+    const kindEl = form.elements.namedItem("kind");
+    const currencyEl = form.elements.namedItem("currency");
+    const sync = () => {
+      // Rate only for non-base (non-HKD) entered currency; destination
+      // fields only for transfers.
+      show("rateToAccount", currencyEl.value !== state.baseCurrency);
+      const isTransfer = kindEl.value === "transfer";
+      show("counterAccountId", isTransfer);
+      show("counterAmount", isTransfer);
+    };
+    kindEl.addEventListener("change", sync);
+    currencyEl.addEventListener("change", sync);
+    sync();
   });
 }
 
@@ -1937,7 +1989,7 @@ function recurringForm(existing) {
     accountId: state.accounts[0] && state.accounts[0].id, active: true};
   openForm(existing ? "Edit recurring item" : "Add recurring item", [
     {name: "name", label: "Name", value: r.name || "", required: true},
-    {name: "kind", label: "Kind", type: "select", value: r.kind,
+    {name: "kind", label: "Type", type: "select", value: r.kind,
      options: ["expense", "income"]},
     {name: "amount", label: "Amount", type: "number", step: "0.01",
      required: true, value: r.amountCents ? r.amountCents / 100 : ""},
@@ -2494,6 +2546,9 @@ function startDemo() {
 
 function handleItemAction(action, id, btn) {
   if (!state) return;
+  if (overviewProtected && btn && btn.closest &&
+      btn.closest("#tab-overview") &&
+      (action === "edit-account" || action === "delete-account")) return;
   const confirmDelete = (what) => confirm("Delete this " + what + "?");
   if (action === "edit-tx") {
     const txs = loadedTx(txMonth) || [];
@@ -2548,6 +2603,12 @@ function handleItemAction(action, id, btn) {
   }
 }
 
+document.addEventListener("change", (e) => {
+  if (e.target.id === "overview-protected") {
+    overviewProtected = e.target.checked;
+    renderOverview();
+  }
+});
 let suppressSwipeClickUntil = 0;
 document.addEventListener("click", (e) => {
   if (Date.now() < suppressSwipeClickUntil) return;
@@ -2567,6 +2628,7 @@ let swipeState = null;
 document.addEventListener("pointerdown", (e) => {
   const wrap = e.target.closest(".swipe-wrap");
   if (!wrap || !state || (e.pointerType === "mouse" && e.button !== 0)) return;
+  if (overviewProtected && wrap.closest("#tab-overview")) return;
   swipeState = {wrap, inner: wrap.querySelector(".swipe-inner"),
     id: e.pointerId, startX: e.clientX, startY: e.clientY,
     dx: 0, engaged: false, dead: false};
@@ -2620,6 +2682,7 @@ document.addEventListener("keydown", (e) => {
     handleItemAction(wrap.dataset.action, Number(wrap.dataset.id), wrap);
   } else if (e.key === "Delete" || e.key === "Backspace") {
     e.preventDefault();
+    if (overviewProtected && wrap.closest("#tab-overview")) return;
     handleItemAction(wrap.dataset.deleteAction, Number(wrap.dataset.id), wrap);
   }
 });
@@ -2634,6 +2697,8 @@ $("#tabs").addEventListener("click", (e) => {
   // The category filter only applies to Transactions; hide the bar on
   // other tabs. Hiding keeps the selected value for when you return.
   $("#category-bar").hidden = btn.dataset.tab !== "transactions";
+  // Overview always starts protected.
+  if (btn.dataset.tab === "overview") overviewProtected = true;
   // Fresh render on entry so the tab reflects the latest loaded data.
   if (state) {
     const renders = {overview: renderOverview, transactions: renderTransactions,
