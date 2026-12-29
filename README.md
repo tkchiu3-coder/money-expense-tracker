@@ -19,7 +19,7 @@ file per month to minimize data loading (schemaVersion 2, "monthly"):
   A month file is created lazily on the first transaction saved in
   that month. On load the app also pre-creates app-owned files for the
   current and next month (best-effort) so Muse can insert into those
-  without any grant/repair step.
+  without any repair step.
 
 Startup downloads only the index + the current month. The Transactions
 tab has a month picker and loads that month on demand (cached in
@@ -51,7 +51,7 @@ negative when money is owed (derived: opening balance + sum of
    - User type: **External**
    - App name: `Money Expense Tracker`, support email: your email
    - Scopes: add `https://www.googleapis.com/auth/drive.file`
-     (the app can only touch files it created or you pick for it)
+     (the app can only touch files it created)
    - Test users: add your own Google account
    - Leave the app in **Testing** status — fine for personal use
      (note: in Testing, refresh tokens expire after 7 days, but this
@@ -128,10 +128,9 @@ preserved. So:
   must not expect the app to read connector-created files. Options:
   (a) import via the app's own CSV/JSON import, which creates
   app-owned files; (b) create the files + index aggregates, then the
-  user runs **Settings > Grant access to month files** (Google Picker,
-  one-time multi-select) **or** **Settings > Repair month file
-  access** and then tells Muse "refill".
-- **Repair** (guaranteed, no Picker): the app probes every month in
+  user runs **Settings > Repair month file access** and then tells
+  Muse "refill".
+- **Repair**: the app probes every month in
   the index; for each 404 month it creates a new app-owned
   `money-expense-tracker-YYYY-MM.json` containing
   `{schemaVersion: 2, month, transactions: [], needsRefill: true}`,
@@ -143,9 +142,6 @@ preserved. So:
   The old inaccessible files are left in Drive untouched (the app
   cannot see/delete them); the user may delete the duplicates by hand
   once refill is confirmed.
-- Picker grant remains an optional alternative that preserves the
-  original files; if Picker is blocked (e.g. in a webview), use
-  Repair.
 
 ### How Muse (or another client) inserts a transaction
 

@@ -635,72 +635,7 @@ function loadMonth(mk) {
 }
 const ensureMonths = (mks) => Promise.all([...new Set(mks)].map(loadMonth));
 
-/* Google Picker grant: month files created outside this app (e.g. by
-   Muse via its Drive connection) return 404 under drive.file until the
-   user selects them in Picker once, which grants this app access. */
-let pickerLoaded = null;
-function loadPickerApi() {
-  if (!pickerLoaded) {
-    pickerLoaded = new Promise((resolve, reject) => {
-      const s = document.createElement("script");
-      s.src = "https://apis.google.com/js/api.js";
-      s.onload = () => window.gapi.load("picker", {callback: resolve});
-      s.onerror = () => reject(new Error("Could not load Google Picker."));
-      document.head.appendChild(s);
-    });
-  }
-  return pickerLoaded;
-}
-async function grantMonthFilesAccess() {
-  try {
-    if (!CONFIG.GOOGLE_API_KEY) {
-      alert("Picker is not configured yet (missing API key). " +
-        "Use Settings > Repair month file access instead.");
-      return;
-    }
-    if (!accessToken) { startRedirectAuth(); return; }
-    await loadPickerApi();
-    const view = new google.picker.DocsView(google.picker.ViewId.DOCS)
-      .setMimeTypes("application/json")
-      .setQuery("money-expense-tracker-")
-      .setIncludeFolders(false);
-    const picker = new google.picker.PickerBuilder()
-      .setAppId(CONFIG.GOOGLE_PROJECT_NUMBER)
-      .setOAuthToken(accessToken)
-      .setDeveloperKey(CONFIG.GOOGLE_API_KEY)
-      .addView(view)
-      .enableFeature(google.picker.Feature.MULTISELECT_ENABLED)
-      .setTitle("Select all money-expense-tracker month files")
-      .setCallback(async (data) => {
-        if (data.action === google.picker.Action.PICKED) {
-          const n = (data.docs || []).length;
-          monthCache.clear();
-          monthLoading.clear();
-          setStatus("Access granted to " + n + " file(s); reloading…");
-          try {
-            if (txMonth) await loadMonth(txMonth);
-            const reportMonth = $("#report-month") && $("#report-month").value;
-            if (reportMonth && reportMonth !== txMonth) await loadMonth(reportMonth);
-            setStatus("Access granted to " + n + " file(s) " +
-              new Date().toLocaleTimeString());
-          } catch (e) {
-            setStatus("Granted " + n + " file(s), but reload failed: " +
-              e.message + " — try Settings > Repair month file access.");
-          }
-          renderAll();
-        }
-      })
-      .build();
-    picker.setVisible(true);
-  } catch (e) {
-    alert("Could not open Google Picker (" + e.message + "). " +
-      "Use Settings > Repair month file access instead — it does not " +
-      "need the Picker.");
-    setStatus("Picker failed: " + e.message);
-  }
-}
-
-/* Repair month file access (guaranteed fallback, no Picker): month files
+/* Repair month file access: month files
    created outside this app return 404 under drive.file. For each such
    month, create a NEW app-owned file (same name, empty, needsRefill
    marker), point the index at it, and keep every aggregate/count
@@ -809,7 +744,7 @@ async function doRepairMonthFilesAccess(monthKeys) {
 
 /* Best-effort on load: make sure app-owned month files exist for the
    current and next month (zero aggregates if new), so Muse can insert
-   into them later without Picker/repair. Never blocks or breaks load. */
+   into them later without repair. Never blocks or breaks load. */
 function ensureCurrentAndNextMonthFiles() {
   if (mode !== "drive" || !state || !driveFileId) return;
   const run = saveChain.then(async () => {
@@ -1184,11 +1119,9 @@ function monthLoadErrorHtml(mk, e) {
       ? " — this month file was created outside the app, so Google " +
         "hides it from the app.</p>" +
         '<div class="toolbar">' +
-        '<button type="button" data-action="grant-access">' +
-        "Grant access (Picker)</button>" +
         '<button type="button" class="primary" data-action="repair-months">' +
         "Repair month files</button></div>" +
-        '<p class="hint">Repair needs no Picker: it creates app-owned ' +
+        '<p class="hint">Repair creates app-owned ' +
         "month files, keeps all totals, then Muse refills the " +
         "transactions. (Settings &gt; Repair month file access does " +
         "the same.)</p>"
@@ -2395,8 +2328,6 @@ document.addEventListener("click", (e) => {
       cached.transactions = cached.transactions.filter((t) => t.id !== id);
       persist([txMonth]);
     }
-  } else if (action === "grant-access") {
-    grantMonthFilesAccess();
   } else if (action === "repair-months") {
     repairMonthFilesAccess().catch((err) =>
       setStatus("Repair failed: " + err.message));
@@ -2573,7 +2504,6 @@ $("#reload-btn").onclick = () => {
   if (mode !== "demo") loadFromDrive().catch((err) =>
     setStatus("Reload failed: " + err.message));
 };
-$("#grant-btn").onclick = () => grantMonthFilesAccess();
 $("#repair-btn").onclick = () =>
   repairMonthFilesAccess().catch((err) => {
     setStatus("Repair failed: " + err.message);
