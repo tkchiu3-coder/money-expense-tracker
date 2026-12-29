@@ -76,6 +76,14 @@
   <section id="tab-accounts" class="tab">
     <div class="toolbar">
       <button id="add-account-btn" type="button" class="primary">+ Add account</button>
+      <label>Month
+        <button id="account-month-prev-year" type="button" title="Previous year">«</button>
+        <button id="account-month-prev" type="button" title="Previous month">‹</button>
+        <input id="account-month" type="month">
+        <button id="account-month-next" type="button" title="Next month">›</button>
+        <button id="account-month-next-year" type="button" title="Next year">»</button>
+      </label>
+      <span class="hint">Begin / End balance for the month (current month End = latest)</span>
     </div>
     <div id="account-list"></div>
   </section>

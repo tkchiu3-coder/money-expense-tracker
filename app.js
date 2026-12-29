@@ -28,6 +28,7 @@ let state = null;          // the index object (schemaVersion 2, see below)
 let monthCache = new Map(); // "YYYY-MM" -> {transactions, fileId, meta}
 let monthLoading = new Map(); // "YYYY-MM" -> Promise (dedupe loads)
 let txMonth = null;        // month shown in the Transactions tab
+let accountMonth = null;   // month shown in the Accounts tab
 let dirtyMonths = new Set(); // months with unsaved changes
 let indexDirty = false;
 let mode = DEMO ? "demo" : "drive";
@@ -262,6 +263,46 @@ const nextMonthKey = (mk) => {
 const emptyMonthAggregates = () => ({count: 0, incomeBaseCents: 0,
   expenseBaseCents: 0, categoryExpenseBaseCents: {}, accountDeltas: {},
   accountTxCounts: {}, accountFlowBaseCents: {}});
+
+/* Begin/end balance for one account in month `mk`, from index
+   aggregates only (no month file download): Begin is the opening
+   balance plus every earlier month's delta; End adds this month's
+   delta. For the current month, End is the latest balance. */
+function accountBalancesForMonth(months, account, mk) {
+  let beginCents = account.openingBalanceCents || 0;
+  for (const [key, entry] of Object.entries(months || {})) {
+    if (key < mk) beginCents += (entry.accountDeltas || {})[account.id] || 0;
+  }
+  const deltaCents =
+    ((months || {})[mk] && months[mk].accountDeltas || {})[account.id] || 0;
+  return {beginCents, deltaCents, endCents: beginCents + deltaCents};
+}
+
+/* Base-currency Begin/End totals across accounts for month `mk`.
+   Accounts whose currency has no rate are excluded (and reported in
+   missingCurrencies when they carry a non-zero balance). */
+function monthBalanceTotals(accounts, months, mk, baseCurrency, rateLookup) {
+  let beginBaseCents = 0, endBaseCents = 0;
+  const missing = new Set();
+  for (const a of accounts || []) {
+    const {beginCents, endCents} = accountBalancesForMonth(months, a, mk);
+    const r = a.currency === baseCurrency ? 1 : rateLookup(a.currency);
+    if (r === null || r === undefined) {
+      if (beginCents || endCents) missing.add(a.currency);
+      continue;
+    }
+    beginBaseCents += Math.round(beginCents * r);
+    endBaseCents += Math.round(endCents * r);
+  }
+  return {beginBaseCents, endBaseCents, missingCurrencies: [...missing]};
+}
+
+const MONTH_NAMES = ["Jan","Feb","Mar","Apr","May","Jun",
+  "Jul","Aug","Sep","Oct","Nov","Dec"];
+function formatMonthLabel(mk) {
+  const [y, m] = String(mk).split("-").map(Number);
+  return (MONTH_NAMES[m - 1] || mk) + " " + y;
+}
 /* monthly-storage:end */
 
 function normalizeIndex(raw) {
@@ -922,9 +963,61 @@ function accountRow(a) {
   </div>`;
 }
 
+/* Accounts tab row for a selected month: Begin (opening + earlier
+   months' deltas) and End (Begin + this month's delta), computed from
+   index aggregates only. Current month End = latest balance. */
+function accountMonthRow(a, mk, isCurrent) {
+  const {beginCents, endCents} =
+    accountBalancesForMonth(state.months, a, mk);
+  const owed = (cents) =>
+    a.type === "credit" && cents < 0 ? " owed" : "";
+  const extra = [
+    a.type,
+    a.creditLimitCents != null ? "limit " + fmt(a.creditLimitCents, a.currency) : "",
+    a.statementDay ? "statement day " + a.statementDay : "",
+    a.dueDay ? "due day " + a.dueDay : "",
+    a.lastReconciledDate ? "reconciled " + a.lastReconciledDate : ""
+  ].filter(Boolean).join(" · ");
+  const baseBegin = toBaseCents(beginCents, a.currency);
+  const baseEnd = toBaseCents(endCents, a.currency);
+  const showBase = a.currency !== state.baseCurrency &&
+    baseBegin !== null && baseEnd !== null && (beginCents || endCents);
+  return `<div class="row">
+    <div class="grow"><div class="title">${esc(a.name)}</div>
+      <div class="meta">${esc(extra)}</div></div>
+    <div class="amount begin-end">
+      <div class="${beginCents < 0 ? "neg" : ""}"><span class="meta">Begin</span>
+        ${fmt(beginCents, a.currency)}${owed(beginCents)}</div>
+      <div class="${endCents < 0 ? "neg" : ""}"><span class="meta">End${isCurrent ? " (latest)" : ""}</span>
+        ${fmt(endCents, a.currency)}${owed(endCents)}</div>
+      ${showBase ? `<div class="meta">≈ ${fmt(baseBegin)} → ${fmt(baseEnd)}</div>` : ""}
+    </div>
+    <button class="small" data-action="reconcile" data-id="${a.id}" type="button">Balance</button>
+    <button class="small" data-action="edit-account" data-id="${a.id}" type="button">Edit</button>
+    <button class="small danger" data-action="delete-account" data-id="${a.id}" type="button">Delete</button>
+  </div>`;
+}
+
 function renderAccounts() {
-  $("#account-list").innerHTML =
-    state.accounts.map(accountRow).join("") || '<p class="empty">No accounts yet.</p>';
+  if (!accountMonth) accountMonth = monthKey(todayISO());
+  const picker = $("#account-month");
+  if (picker && picker.value !== accountMonth) picker.value = accountMonth;
+  const mk = accountMonth;
+  const isCurrent = mk === monthKey(todayISO());
+  const totals = monthBalanceTotals(state.accounts, state.months, mk,
+    state.baseCurrency, rateToBase);
+  const totalsHtml = state.accounts.length ? `<div class="account-totals">
+      <div><span class="day-title">${esc(formatMonthLabel(mk))}</span>
+        <span class="meta">${state.accounts.length} accounts${isCurrent ? " · current month, End = latest balance" : ""}</span></div>
+      <div class="day-totals">Begin <span class="${totals.beginBaseCents < 0 ? "neg" : ""}">${fmt(totals.beginBaseCents)}</span>
+        · End${isCurrent ? " (latest)" : ""} <span class="${totals.endBaseCents < 0 ? "neg" : ""}">${fmt(totals.endBaseCents)}</span></div>
+    </div>
+    ${totals.missingCurrencies.length ? `<p class="error">Missing exchange rate for
+      ${totals.missingCurrencies.map(esc).join(", ")} — totals exclude those accounts.
+      Add rates in Settings.</p>` : ""}` : "";
+  $("#account-list").innerHTML = totalsHtml +
+    (state.accounts.map((a) => accountMonthRow(a, mk, isCurrent)).join("") ||
+     '<p class="empty">No accounts yet.</p>');
 }
 
 function txRow(t) {
@@ -2145,6 +2238,19 @@ $("#report-month-prev").onclick = () => shiftReportMonth(-1);
 $("#report-month-next").onclick = () => shiftReportMonth(1);
 $("#report-month-prev-year").onclick = () => shiftReportMonth(-12);
 $("#report-month-next-year").onclick = () => shiftReportMonth(12);
+const shiftAccountMonth = (delta) => {
+  accountMonth = shiftMonthKey(accountMonth || monthKey(todayISO()), delta);
+  renderAccounts(); // aggregates only; no month file download
+};
+$("#account-month-prev").onclick = () => shiftAccountMonth(-1);
+$("#account-month-next").onclick = () => shiftAccountMonth(1);
+$("#account-month-prev-year").onclick = () => shiftAccountMonth(-12);
+$("#account-month-next-year").onclick = () => shiftAccountMonth(12);
+$("#account-month").onchange = (e) => {
+  if (!isMonthKey(e.target.value)) return;
+  accountMonth = e.target.value;
+  renderAccounts();
+};
 $("#tx-month").onchange = (e) => {
   if (!isMonthKey(e.target.value)) return;
   txMonth = e.target.value;
