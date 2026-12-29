@@ -148,9 +148,6 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 .account-grid-row .amount { font-weight: 650; text-align: right; white-space: nowrap; }
 .account-grid-head { color: var(--muted); font-size: .82rem; font-weight: 650;
   border-bottom: 2px solid var(--accent); padding-bottom: .3rem; }
-.account-grand-total { background: var(--card); margin-top: .7rem;
-  border-bottom: 2px solid var(--accent); }
-.account-grand-total .day-title { font-weight: 700; }
 .account-group-head { background: var(--card); margin-top: .7rem;
   border-bottom: 2px solid var(--accent); }
 .account-group-head .day-title { font-weight: 700; }

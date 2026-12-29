@@ -1119,11 +1119,6 @@ function renderAccounts() {
   const headerHtml = state.accounts.length ? `<div class="account-grid-head account-grid-row">
       <div>Account</div><div class="amount">Begin</div>
       <div class="amount">End</div>
-    </div>
-    <div class="account-grid-row account-grand-total">
-      <div class="day-title">All accounts</div>
-      <div class="amount ${totals.beginBaseCents < 0 ? "neg" : ""}">${fmt(totals.beginBaseCents)}</div>
-      <div class="amount ${totals.endBaseCents < 0 ? "neg" : ""}">${fmt(totals.endBaseCents)}</div>
     </div>` : "";
   $("#account-list").innerHTML = totalsHtml + headerHtml +
     (groupHtml || '<p class="empty">No accounts yet.</p>');
