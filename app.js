@@ -1037,7 +1037,6 @@ function accountMonthRow(a, mk, isCurrent) {
   const owed = (cents) =>
     a.type === "credit" && cents < 0 ? " owed" : "";
   const extra = [
-    a.type,
     a.creditLimitCents != null ? "limit " + fmt(a.creditLimitCents, a.currency) : "",
     a.statementDay ? "statement day " + a.statementDay : "",
     a.dueDay ? "due day " + a.dueDay : "",
@@ -1047,10 +1046,11 @@ function accountMonthRow(a, mk, isCurrent) {
   const baseEnd = toBaseCents(endCents, a.currency);
   const showBase = a.currency !== state.baseCurrency &&
     baseBegin !== null && baseEnd !== null && (beginCents || endCents);
+  const meta = [extra, showBase ? `≈ ${fmt(baseBegin)} → ${fmt(baseEnd)}` : ""]
+    .filter(Boolean).join(" · ");
   return `<div class="account-grid-row">
     <div class="grow"><div class="title">${esc(a.name)}</div>
-      <div class="meta">${esc(extra)}${showBase
-        ? ` · ≈ ${fmt(baseBegin)} → ${fmt(baseEnd)}` : ""}</div></div>
+      ${meta ? `<div class="meta">${esc(meta)}</div>` : ""}</div>
     <div class="amount ${beginCents < 0 ? "neg" : ""}">
       ${fmt(beginCents, a.currency)}${owed(beginCents)}</div>
     <div class="amount ${endCents < 0 ? "neg" : ""}">
@@ -1071,13 +1071,10 @@ function renderAccounts() {
   const isCurrent = mk === monthKey(todayISO());
   const totals = monthBalanceTotals(state.accounts, state.months, mk,
     state.baseCurrency, rateToBase);
-  const totalsHtml = state.accounts.length ? `<div class="account-totals">
-      <div><span class="day-title">${esc(formatMonthLabel(mk))}</span>
-        <span class="meta">${state.accounts.length} accounts</span></div>
-    </div>
-    ${totals.missingCurrencies.length ? `<p class="error">Missing exchange rate for
+  const totalsHtml = totals.missingCurrencies.length
+    ? `<p class="error">Missing exchange rate for
       ${totals.missingCurrencies.map(esc).join(", ")} — totals exclude those accounts.
-      Add rates in Settings.</p>` : ""}` : "";
+      Add rates in Settings.</p>` : "";
   // Grouped Cash / Bank / Credit, each with Begin/End subtotals in base
   // currency; Begin and End are two aligned columns throughout.
   const groups = [["cash", "Cash"], ["bank", "Bank"], ["credit", "Credit"]];
