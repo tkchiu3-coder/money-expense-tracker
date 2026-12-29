@@ -156,7 +156,14 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 .account-group-head .day-title { font-weight: 700; }
 .account-actions { display: flex; gap: .35rem; }
 @media (max-width: 700px) {
-  .account-grid-row { grid-template-columns: minmax(0, 1fr) 95px 95px; }
+  /* Amounts size to content (fixed 95px overflowed/overlapped for
+     7-figure balances); smaller amount font keeps name + Begin + End
+     on one line on phones. */
+  .account-grid-row { grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: .45rem; }
+  .account-grid-row .amount { font-size: .78rem; letter-spacing: -.02em; }
+  .account-grid-row .title, .account-grid-row .day-title {
+    font-size: .92rem; white-space: normal; overflow-wrap: anywhere; }
   .account-actions { grid-column: 1 / -1; justify-content: flex-end; }
   .account-grid-head > div:last-child,
   .account-grand-total > div:last-child,
