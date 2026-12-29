@@ -1301,12 +1301,15 @@ function renderReports() {
         <div class="value ${income - expense < 0 ? "neg" : "pos"}">${fmt(income - expense)}</div></div>
     </div>
     <h2>Spending by category (${esc(mk)})</h2>
-    ${catRows.map(([cat, p]) => `<div class="bar-row">
-        <div>${esc(cat)}${p.subs.length ? `<div class="meta">${p.subs
-          .sort((a, b) => b[1] - a[1])
-          .map(([s, v]) => esc(s) + " " + fmt(v)).join(" · ")}</div>` : ""}</div>
+    ${catRows.map(([cat, p]) => `<div class="cat-row">
+        <div class="cat-head"><span class="cat-name">${esc(cat)}</span>
+          <span class="cat-amount">${fmt(p.total)}</span></div>
         <div class="bar-track"><div class="bar-fill" style="width:${(p.total / maxCat * 100).toFixed(1)}%"></div></div>
-        <div style="text-align:right">${fmt(p.total)}</div></div>`).join("")
+        ${p.subs.length ? `<div class="cat-subs">${p.subs
+          .sort((a, b) => b[1] - a[1])
+          .map(([s, v]) => `<span class="cat-sub">${esc(s.slice(cat.length + 1))} ${fmt(v)}</span>`)
+          .join("")}</div>` : ""}
+      </div>`).join("")
       || '<p class="empty">No expenses this month.</p>'}
     <h2>By account (${esc(mk)}, base currency)</h2>
     <table><tr><th>Account</th><th>In</th><th>Out</th><th>Net</th></tr>
@@ -1316,11 +1319,12 @@ function renderReports() {
         <td>${fmt(v.out)}</td><td>${fmt(v.in - v.out)}</td></tr>`;
     }).join("") || '<tr><td colspan="4">No activity</td></tr>'}
     </table>
+    ${mk === monthKey(todayISO()) ? `
     <h2>Last 6 months</h2>
     <table><tr><th>Month</th><th>Income</th><th>Spent</th><th>Saved</th></tr>
     ${months.map((m) => `<tr><td>${m.key}</td><td>${fmt(m.mi)}</td>
       <td>${fmt(m.me)}</td><td>${fmt(m.mi - m.me)}</td></tr>`).join("")}
-    </table>`;
+    </table>` : ""}`;
 }
 
 
