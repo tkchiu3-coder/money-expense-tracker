@@ -953,6 +953,68 @@ function monthLoadErrorHtml(mk, e) {
       : "</p>");
 }
 
+/* day-grouping:start (pure helpers, unit-tested under node) */
+/* Group already-sorted (newest first) visible rows by calendar day,
+   preserving row order within each day. Totals are base-currency cents
+   for the visible rows only; transfers are excluded from income/expense
+   (money moving between own accounts), adjustments count signed. */
+function groupTransactionsByDay(rows, baseCentsFn) {
+  const groups = [];
+  const byDate = new Map();
+  for (const t of rows) {
+    let g = byDate.get(t.date);
+    if (!g) {
+      g = {date: t.date, rows: [], count: 0, incomeBaseCents: 0,
+        expenseBaseCents: 0, adjustmentBaseCents: 0, netBaseCents: 0};
+      byDate.set(t.date, g);
+      groups.push(g);
+    }
+    g.rows.push(t);
+    g.count++;
+    const base = Math.abs(baseCentsFn(t));
+    if (t.kind === "income") g.incomeBaseCents += base;
+    else if (t.kind === "expense") g.expenseBaseCents += base;
+    else if (t.kind === "adjustment") {
+      g.adjustmentBaseCents += (t.amountCents >= 0 ? base : -base);
+    }
+    // transfer: excluded from income/expense/net
+  }
+  for (const g of groups) {
+    g.netBaseCents = g.incomeBaseCents - g.expenseBaseCents +
+      g.adjustmentBaseCents;
+  }
+  return groups;
+}
+
+/* "2026-12-29" -> "Tue 29 Dec 2026" (UTC so timezone never shifts day). */
+function formatDayLabel(dateStr) {
+  const d = new Date(String(dateStr) + "T00:00:00Z");
+  if (Number.isNaN(d.getTime())) return String(dateStr);
+  return new Intl.DateTimeFormat("en-GB", {weekday: "short", day: "numeric",
+    month: "short", year: "numeric", timeZone: "UTC"}).format(d)
+    .replace(",", "");
+}
+/* day-grouping:end */
+
+function dayGroupHeader(g) {
+  const parts = [];
+  if (g.incomeBaseCents) parts.push(
+    '<span class="pos">in +' + fmt(g.incomeBaseCents) + "</span>");
+  if (g.expenseBaseCents) parts.push(
+    '<span class="neg">out −' + fmt(g.expenseBaseCents) + "</span>");
+  if (g.adjustmentBaseCents) parts.push(
+    "adj " + (g.adjustmentBaseCents >= 0 ? "+" : "−") +
+    fmt(Math.abs(g.adjustmentBaseCents)));
+  if (!parts.length) parts.push("transfers only");
+  else parts.push("net " + (g.netBaseCents >= 0 ? "+" : "−") +
+    fmt(Math.abs(g.netBaseCents)));
+  return '<div class="day-group-header">' +
+    '<div><span class="day-title">' + esc(formatDayLabel(g.date)) +
+    '</span> <span class="meta">' + g.count +
+    (g.count === 1 ? " transaction" : " transactions") + "</span></div>" +
+    '<div class="day-totals">' + parts.join(" · ") + "</div></div>";
+}
+
 function renderTransactions() {
   if (!txMonth) txMonth = monthKey(todayISO());
   const picker = $("#tx-month");
@@ -981,7 +1043,9 @@ function renderTransactions() {
         "awaiting refill: totals/balances are preserved (" +
         monthAggregate(txMonth).count + " transaction(s) in the index), " +
         'but the records are not in this file yet. Tell Muse "refill".</p>'
-      : "") + (rows.map(txRow).join("") ||
+      : "") + (groupTransactionsByDay(rows, txBaseCents)
+        .map((g) => dayGroupHeader(g) + g.rows.map(txRow).join(""))
+        .join("") ||
       '<p class="empty">No transactions in ' + esc(txMonth) +
       (catFilter ? " for category " + esc(catFilter) : "") + '.</p>');
     const spent = rows.filter((t) => t.kind === "expense")

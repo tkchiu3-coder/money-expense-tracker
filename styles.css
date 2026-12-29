@@ -58,6 +58,17 @@ nav#tabs button.active { background: var(--accent); color: var(--accent-text); b
 .row .amount { font-weight: 650; text-align: right; white-space: nowrap; }
 .row .amount .meta { font-weight: 400; }
 .pos { color: var(--pos); } .neg { color: var(--neg); }
+.day-group-header {
+  position: sticky; top: 0; z-index: 2;
+  display: flex; flex-wrap: wrap; align-items: baseline;
+  justify-content: space-between; gap: .15rem 1rem;
+  background: var(--bg); border-bottom: 2px solid var(--accent);
+  padding: .55rem .15rem .35rem; margin: 1rem 0 .55rem;
+}
+.day-group-header:first-child { margin-top: .25rem; }
+.day-group-header .day-title { font-weight: 700; }
+.day-group-header .meta { color: var(--muted); font-size: .82rem; }
+.day-group-header .day-totals { color: var(--muted); font-size: .88rem; white-space: nowrap; }
 .toolbar { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: 1rem 0; }
 button, .file-btn {
   border: 1px solid var(--border); background: var(--card); color: var(--text);
