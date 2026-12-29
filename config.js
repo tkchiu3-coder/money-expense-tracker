@@ -2,6 +2,6 @@
 // Google Cloud Console (see README.md). While it is empty the app runs in
 // local demo mode using localStorage.
 window.APP_CONFIG = {
-  GOOGLE_CLIENT_ID: "",
+  GOOGLE_CLIENT_ID: "201360287769-d1b7gk8mobpu9dgstqn8fvlmigah3f59.apps.googleusercontent.com",
   DATA_FILE_NAME: "money-expense-tracker-data.json"
 };
