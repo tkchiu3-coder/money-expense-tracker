@@ -1047,19 +1047,19 @@ function accountMonthRow(a, mk, isCurrent) {
   const baseEnd = toBaseCents(endCents, a.currency);
   const showBase = a.currency !== state.baseCurrency &&
     baseBegin !== null && baseEnd !== null && (beginCents || endCents);
-  return `<div class="row">
+  return `<div class="account-grid-row">
     <div class="grow"><div class="title">${esc(a.name)}</div>
-      <div class="meta">${esc(extra)}</div></div>
-    <div class="amount begin-end">
-      <div class="${beginCents < 0 ? "neg" : ""}"><span class="meta">Begin</span>
-        ${fmt(beginCents, a.currency)}${owed(beginCents)}</div>
-      <div class="${endCents < 0 ? "neg" : ""}"><span class="meta">End${isCurrent ? " (latest)" : ""}</span>
-        ${fmt(endCents, a.currency)}${owed(endCents)}</div>
-      ${showBase ? `<div class="meta">≈ ${fmt(baseBegin)} → ${fmt(baseEnd)}</div>` : ""}
+      <div class="meta">${esc(extra)}${showBase
+        ? ` · ≈ ${fmt(baseBegin)} → ${fmt(baseEnd)}` : ""}</div></div>
+    <div class="amount ${beginCents < 0 ? "neg" : ""}">
+      ${fmt(beginCents, a.currency)}${owed(beginCents)}</div>
+    <div class="amount ${endCents < 0 ? "neg" : ""}">
+      ${fmt(endCents, a.currency)}${owed(endCents)}</div>
+    <div class="account-actions">
+      <button class="small" data-action="reconcile" data-id="${a.id}" type="button">Balance</button>
+      <button class="small" data-action="edit-account" data-id="${a.id}" type="button">Edit</button>
+      <button class="small danger" data-action="delete-account" data-id="${a.id}" type="button">Delete</button>
     </div>
-    <button class="small" data-action="reconcile" data-id="${a.id}" type="button">Balance</button>
-    <button class="small" data-action="edit-account" data-id="${a.id}" type="button">Edit</button>
-    <button class="small danger" data-action="delete-account" data-id="${a.id}" type="button">Delete</button>
   </div>`;
 }
 
@@ -1073,16 +1073,43 @@ function renderAccounts() {
     state.baseCurrency, rateToBase);
   const totalsHtml = state.accounts.length ? `<div class="account-totals">
       <div><span class="day-title">${esc(formatMonthLabel(mk))}</span>
-        <span class="meta">${state.accounts.length} accounts${isCurrent ? " · current month, End = latest balance" : ""}</span></div>
-      <div class="day-totals">Begin <span class="${totals.beginBaseCents < 0 ? "neg" : ""}">${fmt(totals.beginBaseCents)}</span>
-        · End${isCurrent ? " (latest)" : ""} <span class="${totals.endBaseCents < 0 ? "neg" : ""}">${fmt(totals.endBaseCents)}</span></div>
+        <span class="meta">${state.accounts.length} accounts</span></div>
     </div>
     ${totals.missingCurrencies.length ? `<p class="error">Missing exchange rate for
       ${totals.missingCurrencies.map(esc).join(", ")} — totals exclude those accounts.
       Add rates in Settings.</p>` : ""}` : "";
-  $("#account-list").innerHTML = totalsHtml +
-    (state.accounts.map((a) => accountMonthRow(a, mk, isCurrent)).join("") ||
-     '<p class="empty">No accounts yet.</p>');
+  // Grouped Cash / Bank / Credit, each with Begin/End subtotals in base
+  // currency; Begin and End are two aligned columns throughout.
+  const groups = [["cash", "Cash"], ["bank", "Bank"], ["credit", "Credit"]];
+  const knownTypes = new Set(groups.map(([t]) => t));
+  const otherAccounts = state.accounts.filter((a) => !knownTypes.has(a.type));
+  if (otherAccounts.length) groups.push(["other", "Other"]);
+  const groupHtml = groups.map(([type, label]) => {
+    const accounts = type === "other" ? otherAccounts
+      : state.accounts.filter((a) => a.type === type);
+    if (!accounts.length) return "";
+    const sub = monthBalanceTotals(accounts, state.months, mk,
+      state.baseCurrency, rateToBase);
+    return `<div class="account-group-head account-grid-row">
+        <div class="day-title">${label} <span class="meta">(${accounts.length})</span></div>
+        <div class="amount ${sub.beginBaseCents < 0 ? "neg" : ""}">${fmt(sub.beginBaseCents)}</div>
+        <div class="amount ${sub.endBaseCents < 0 ? "neg" : ""}">${fmt(sub.endBaseCents)}</div>
+        <div></div>
+      </div>` +
+      accounts.map((a) => accountMonthRow(a, mk, isCurrent)).join("");
+  }).join("");
+  const headerHtml = state.accounts.length ? `<div class="account-grid-head account-grid-row">
+      <div>Account</div><div class="amount">Begin</div>
+      <div class="amount">End</div><div></div>
+    </div>
+    <div class="account-grid-row account-grand-total">
+      <div class="day-title">All accounts</div>
+      <div class="amount ${totals.beginBaseCents < 0 ? "neg" : ""}">${fmt(totals.beginBaseCents)}</div>
+      <div class="amount ${totals.endBaseCents < 0 ? "neg" : ""}">${fmt(totals.endBaseCents)}</div>
+      <div></div>
+    </div>` : "";
+  $("#account-list").innerHTML = totalsHtml + headerHtml +
+    (groupHtml || '<p class="empty">No accounts yet.</p>');
 }
 
 function txRow(t) {
