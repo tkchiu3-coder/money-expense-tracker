@@ -25,10 +25,12 @@
 </div>
 
 <section id="signin-screen" hidden>
-  <p>Your data lives in a single JSON file in your Google Drive
-     (<code id="data-file-name"></code>). Sign in to load it; on first
-     sign-in an empty file is created; bring existing records in via
-     Settings &gt; Import JSON / CSV. No personal data is bundled with this app.</p>
+  <p>Your data lives in JSON files in your Google Drive: an index
+     (<code id="data-file-name"></code>) plus one file per month
+     (<code>money-expense-tracker-YYYY-MM.json</code>), loaded on demand.
+     Sign in to load it; on first sign-in an empty index is created;
+     bring existing records in via Settings &gt; Import JSON / CSV.
+     No personal data is bundled with this app.</p>
   <button id="signin-btn" type="button" class="primary">Sign in with Google</button>
   <button id="demo-btn" type="button">Use local demo instead</button>
   <p id="signin-error" class="error"></p>
@@ -50,7 +52,8 @@
   <section id="tab-transactions" class="tab">
     <div class="toolbar">
       <button id="add-tx-btn" type="button" class="primary">+ Add transaction</button>
-      <input id="tx-search" type="search" placeholder="Search note / category">
+      <label>Month <input id="tx-month" type="month"></label>
+      <input id="tx-search" type="search" placeholder="Search note / category (this month)">
       <select id="tx-filter-account"><option value="">All accounts</option></select>
     </div>
     <div id="tx-list"></div>

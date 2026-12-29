@@ -1,11 +1,36 @@
 # Money Expense Tracker (GitHub Pages + Google Drive)
 
 Static web app, no build step. GitHub Pages serves the HTML/CSS/JS;
-all data lives in one JSON file (`money-expense-tracker-data.json`) in
-the owner's Google Drive. Amounts are stored in cents; a credit
-account's `balanceCents` is negative when money is owed. The JSON shape
-matches the Muse Money Expense Tracker export, so Muse can insert
-transactions by updating that Drive file.
+all data lives in JSON files in the owner's Google Drive, split one
+file per month to minimize data loading (schemaVersion 2, "monthly"):
+
+- `money-expense-tracker-data.json` — the **index**: `baseCurrency`,
+  `accounts`, `exchangeRates`, `budgets`, `recurring`,
+  `nextTransactionId`, and a `months` map keyed `YYYY-MM`. Each month
+  entry holds `fileId`, `fileName`, `count`, `incomeBaseCents`,
+  `expenseBaseCents`, `categoryExpenseBaseCents`,
+  `accountDeltas` (balance movement per account, in that account's
+  currency), `accountTxCounts`, and `accountFlowBaseCents`
+  (`{accountId: {in, out}}`, income/expense in base currency). These
+  aggregates are enough for balances, overview, budgets, forecast and
+  the last-6-months report without downloading transaction files.
+- `money-expense-tracker-YYYY-MM.json` — one per month:
+  `{schemaVersion: 2, month: "YYYY-MM", transactions: [...]}`.
+  A month file is created lazily on the first transaction saved in
+  that month.
+
+Startup downloads only the index + the current month. The Transactions
+tab has a month picker and loads that month on demand (cached in
+memory); Reports loads the selected month on demand. Adding, editing
+(including moving a transaction across months) or deleting saves only
+the affected month file(s) plus the index with refreshed aggregates.
+CSV import loads/saves only the months the CSV touches. Export JSON
+loads all months and downloads the combined old shape; Import JSON
+(replace all) splits the import back into monthly files.
+
+Amounts are stored in cents; a credit account's `balanceCents` is
+negative when money is owed (derived: opening balance + sum of
+`accountDeltas` across months).
 
 ## Files
 
@@ -53,16 +78,22 @@ transactions by updating that Drive file.
 
 - On sign-in the app searches Drive for `money-expense-tracker-data.json`
   (scope `drive.file`, so it only sees files it created). If missing, it
-  creates an empty file. If present, it downloads it. Existing records
-  are then brought in via Settings > Import JSON, or inserted into that
-  Drive file afterwards.
-- Every change is saved back with `files.update`. Before saving, the app
-  re-checks the file's `modifiedTime`/`version`; if someone else (e.g.
-  Muse inserting a transaction) changed it, you get a conflict banner
-  with **Reload from Drive** / **Overwrite anyway** instead of silently
-  clobbering the newer records.
-- Access tokens last about an hour; the app re-requests silently and
-  only shows a popup when Google requires interaction.
+  creates an empty index. If present in the old single-file shape (a
+  `transactions` array, no schemaVersion 2), it **migrates in place**:
+  transactions are split into monthly files first, then the file is
+  rewritten as the index, preserving accounts, rates, budgets and
+  recurring items. An empty old file converts cleanly with no month
+  files. Existing records are brought in via Settings > Import JSON/CSV.
+- Every change is saved back with `files.update` (affected month
+  file(s) first, then the index). Before saving, the app re-checks
+  `modifiedTime`/`version` of the index and every month file it is
+  about to write; if someone else (e.g. Muse inserting a transaction)
+  changed one, you get a conflict banner with **Reload from Drive** /
+  **Overwrite anyway** instead of silently clobbering newer records.
+- Sign-in is a full-page redirect to Google (no popups, which some
+  webviews block); the access token is kept in `sessionStorage` so a
+  refresh within the tab does not sign you out. Tokens last about an
+  hour, then the app redirects to Google again.
 - Import/Export JSON buttons in Settings work in both modes.
   Import JSON replaces all data.
 - **Import CSV** (Settings) appends old records without wiping current
@@ -80,6 +111,31 @@ transactions by updating that Drive file.
 ## Note on `drive.file` and Muse inserts
 
 Because `drive.file` is per-file, the web app cannot see a JSON that
-Muse created through its own Drive connection. So the file must be
-created by the web app on first sign-in (empty, then Import JSON), after
-which Muse updates that same file by ID through its Drive connection.
+Muse created through its own Drive connection. So the index file must
+be created by the web app on first sign-in (empty, then Import
+JSON/CSV), after which Muse updates the same files by ID through its
+Drive connection. Month files Muse creates for a brand-new month are
+fine as long as Muse also records their `fileId` in the index — the
+app opens month files by the ID in the index, never by name search
+(except during one-time migration).
+
+### How Muse (or another client) inserts a transaction
+
+1. Read the index `money-expense-tracker-data.json`. Note
+   `nextTransactionId`, the accounts, and the target month's entry.
+2. Load that month's file (`months["YYYY-MM"].fileId`), or create
+   `money-expense-tracker-YYYY-MM.json` with
+   `{schemaVersion: 2, month: "YYYY-MM", transactions: []}` if the
+   month has no entry yet.
+3. Append the transaction with `id` = `nextTransactionId`, and
+   increment `nextTransactionId` in the index. Amounts in cents;
+   `kind` is `expense` / `income` / `transfer` / `adjustment`
+   (adjustment amount is signed); set `baseAmountCents` /
+   `baseCurrency` like existing records.
+4. Refresh that month's aggregates in the index from the month's full
+   transaction list (`count`, `incomeBaseCents`, `expenseBaseCents`,
+   `categoryExpenseBaseCents`, `accountDeltas`, `accountTxCounts`,
+   `accountFlowBaseCents`, plus `fileId`/`fileName` for a new month).
+5. Save the month file first, then the index. If the app is open, its
+   next save will detect the changed `version`/`modifiedTime` and ask
+   the user to reload instead of overwriting your insert.

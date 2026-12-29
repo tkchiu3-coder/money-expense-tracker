@@ -17,16 +17,16 @@
 <p>Money Expense Tracker is a personal expense-tracking web app. This policy explains what data the app accesses and how it is handled.</p>
 
 <h2>Data the app accesses</h2>
-<p>When you sign in with Google, the app requests only the <code>drive.file</code> scope. This lets the app create and access a single data file (<code>money-expense-tracker-data.json</code>) in your own Google Drive. The app cannot see, read, or modify any other files in your Drive.</p>
+<p>When you sign in with Google, the app requests only the <code>drive.file</code> scope. This lets the app create and access its own data files in your Google Drive: an index file (<code>money-expense-tracker-data.json</code>) plus one file per month of transactions (<code>money-expense-tracker-YYYY-MM.json</code>). The app cannot see, read, or modify any other files in your Drive.</p>
 
 <h2>Where your data is stored</h2>
-<p>Your accounts, transactions, budgets, and settings are stored only in that JSON file in your Google Drive. The app itself is static code hosted on GitHub Pages; there is no application server, database, analytics, advertising, or tracking operated by the developer, and your financial data is never sent to the developer or any third party other than Google Drive as described above.</p>
+<p>Your accounts, transactions, budgets, and settings are stored only in those JSON files in your Google Drive. The app itself is static code hosted on GitHub Pages; there is no application server, database, analytics, advertising, or tracking operated by the developer, and your financial data is never sent to the developer or any third party other than Google Drive as described above.</p>
 
 <h2>How data is used</h2>
 <p>Data is used solely to display and manage your expense records in your browser. It is not sold, shared, or used for advertising or profiling.</p>
 
 <h2>Deleting your data</h2>
-<p>You can delete the <code>money-expense-tracker-data.json</code> file from your Google Drive at any time, and revoke the app's access at <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.</p>
+<p>You can delete the <code>money-expense-tracker-data.json</code> index and the <code>money-expense-tracker-YYYY-MM.json</code> month files from your Google Drive at any time, and revoke the app's access at <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.</p>
 
 <h2>Contact</h2>
 <p>Questions about this policy: tkchiu3@gmail.com</p>

@@ -1,6 +1,10 @@
 "use strict";
 /* Money Expense Tracker — static GitHub Pages app, Google Drive JSON store.
-   Data shape matches the Muse export: amounts in cents, credit balance
+   Storage (schemaVersion 2, "monthly"): money-expense-tracker-data.json is
+   an index (accounts, rates, budgets, recurring, nextTransactionId, and
+   per-month aggregates); transactions live in one file per month,
+   money-expense-tracker-YYYY-MM.json, loaded on demand so startup only
+   downloads the index + current month. Amounts in cents, credit balance
    negative = owed, exchangeRates rate = base currency per 1 foreign unit. */
 
 const CURRENCIES = ["HKD","USD","CNY","JPY","EUR","GBP","AUD","CAD","SGD","TWD",
@@ -20,13 +24,17 @@ const SS_TOKEN = "met-access-token";
 const EMPTY_DATA = {baseCurrency: "HKD", accounts: [], transactions: [],
   exchangeRates: [], budgets: [], recurring: []};
 
-let state = null;          // the data object (same shape as export)
+let state = null;          // the index object (schemaVersion 2, see below)
+let monthCache = new Map(); // "YYYY-MM" -> {transactions, fileId, meta}
+let monthLoading = new Map(); // "YYYY-MM" -> Promise (dedupe loads)
+let txMonth = null;        // month shown in the Transactions tab
+let dirtyMonths = new Set(); // months with unsaved changes
+let indexDirty = false;
 let mode = DEMO ? "demo" : "drive";
 let driveFileId = localStorage.getItem(LS_FILE_ID) || null;
-let driveMeta = null;      // {modifiedTime, version} as last loaded/saved
+let driveMeta = null;      // index file {modifiedTime, version} as loaded/saved
 let accessToken = null;
 let tokenExpiry = 0;
-let tokenClient = null;
 let pendingSave = null;
 
 const $ = (sel) => document.querySelector(sel);
@@ -52,35 +60,184 @@ const nextId = (rows) => rows.reduce((m, r) => Math.max(m, r.id || 0), 0) + 1;
 const accountById = (id) => state.accounts.find((a) => a.id === id);
 const setStatus = (msg) => { $("#sync-status").textContent = msg; };
 
-function normalizeState(raw) {
+/* monthly-storage:start (pure helpers, unit-tested under node) */
+
+const monthKeyOf = (dateStr) => String(dateStr).slice(0, 7);
+const monthFileName = (mk) => "money-expense-tracker-" + mk + ".json";
+const isMonthKey = (mk) => /^\d{4}-\d{2}$/.test(String(mk || ""));
+
+/* Base-currency cents for a transaction. Prefers the stored base amount
+   (historical rate); otherwise converts via rateLookup(currency), which
+   returns base-per-unit or null. */
+function txBaseCentsPure(t, accountsById, baseCurrency, rateLookup) {
+  if (t.baseCurrency === baseCurrency && t.baseAmountCents != null) {
+    return t.baseAmountCents;
+  }
+  const acc = accountsById[t.accountId];
+  const r = rateLookup(acc ? acc.currency : baseCurrency);
+  return r === null || r === undefined ? 0 : Math.round(t.amountCents * r);
+}
+
+/* Aggregates stored in the index per month, sufficient for balances,
+   overview, budgets, forecast and the last-6-months report without
+   downloading that month's transactions. accountDeltas are in each
+   account's own currency (balance movement); the *BaseCents figures are
+   in base currency. accountTxCounts counts both sides of a transfer
+   (account-delete guard). accountFlowBaseCents is income/expense only
+   (reports by-account table). */
+function computeMonthAggregates(transactions, accounts, baseCurrency, rateLookup) {
+  const byId = Object.fromEntries(accounts.map((a) => [a.id, a]));
+  const agg = {count: transactions.length, incomeBaseCents: 0,
+    expenseBaseCents: 0, categoryExpenseBaseCents: {}, accountDeltas: {},
+    accountTxCounts: {}, accountFlowBaseCents: {}};
+  const delta = (id, cents) => {
+    if (id === null || id === undefined) return;
+    agg.accountDeltas[id] = (agg.accountDeltas[id] || 0) + cents;
+  };
+  const countTx = (id) => {
+    if (id === null || id === undefined) return;
+    agg.accountTxCounts[id] = (agg.accountTxCounts[id] || 0) + 1;
+  };
+  for (const t of transactions) {
+    countTx(t.accountId);
+    if (t.kind === "expense") {
+      delta(t.accountId, -t.amountCents);
+      const base = txBaseCentsPure(t, byId, baseCurrency, rateLookup);
+      agg.expenseBaseCents += base;
+      agg.categoryExpenseBaseCents[t.category] =
+        (agg.categoryExpenseBaseCents[t.category] || 0) + base;
+      const f = agg.accountFlowBaseCents[t.accountId] ||
+        (agg.accountFlowBaseCents[t.accountId] = {in: 0, out: 0});
+      f.out += base;
+    } else if (t.kind === "income") {
+      delta(t.accountId, t.amountCents);
+      const base = txBaseCentsPure(t, byId, baseCurrency, rateLookup);
+      agg.incomeBaseCents += base;
+      const f = agg.accountFlowBaseCents[t.accountId] ||
+        (agg.accountFlowBaseCents[t.accountId] = {in: 0, out: 0});
+      f.in += base;
+    } else if (t.kind === "adjustment") {
+      delta(t.accountId, t.amountCents); // signed
+    } else if (t.kind === "transfer") {
+      delta(t.accountId, -t.amountCents);
+      countTx(t.counterAccountId);
+      delta(t.counterAccountId, t.counterAmountCents ?? t.amountCents);
+    }
+  }
+  return agg;
+}
+
+function groupTransactionsByMonth(transactions) {
+  const months = {};
+  for (const t of transactions || []) {
+    const mk = monthKeyOf(t.date);
+    (months[mk] || (months[mk] = [])).push(t);
+  }
+  return months;
+}
+
+/* Old single-file shape (or a combined export) -> {index, monthsTx}.
+   Index month entries carry aggregates but no fileId yet. */
+function splitCombinedData(raw, rateLookup) {
+  const src = JSON.parse(JSON.stringify(raw || {}));
+  const index = {
+    schemaVersion: 2, storage: "monthly",
+    baseCurrency: src.baseCurrency || "HKD",
+    accounts: src.accounts || [],
+    exchangeRates: src.exchangeRates || [],
+    budgets: src.budgets || [],
+    recurring: src.recurring || [],
+    nextTransactionId: src.nextTransactionId ||
+      (src.transactions || []).reduce((m, t) => Math.max(m, t.id || 0), 0) + 1,
+    months: {}
+  };
+  const monthsTx = groupTransactionsByMonth(src.transactions || []);
+  const lookup = rateLookup || ((currency) => {
+    if (currency === index.baseCurrency) return 1;
+    const rows = index.exchangeRates
+      .filter((r) => r.currency === currency && r.baseCurrency === index.baseCurrency)
+      .sort((a, b) => String(b.asOfDate).localeCompare(String(a.asOfDate)));
+    return rows.length ? rows[0].rate : null;
+  });
+  for (const [mk, txs] of Object.entries(monthsTx)) {
+    index.months[mk] = {fileId: null, fileName: monthFileName(mk),
+      ...computeMonthAggregates(txs, index.accounts, index.baseCurrency, lookup)};
+  }
+  return {index, monthsTx};
+}
+
+function isMonthlyIndex(raw) {
+  return !!raw && raw.schemaVersion === 2 && raw.storage === "monthly" &&
+    raw.months && typeof raw.months === "object" && !Array.isArray(raw.transactions);
+}
+
+/* Balances are derived: opening + sum of per-month accountDeltas. */
+function balancesFromIndex(index) {
+  const balances = {};
+  for (const a of index.accounts) balances[a.id] = a.openingBalanceCents || 0;
+  for (const entry of Object.values(index.months || {})) {
+    for (const [id, cents] of Object.entries(entry.accountDeltas || {})) {
+      if (balances[id] !== undefined) balances[id] += cents;
+    }
+  }
+  return balances;
+}
+
+/* Insert or replace `record` in a {month: [tx]} map, removing any older
+   copy from whichever month held it (cross-month edit). Returns the
+   affected month keys. */
+function moveTransaction(monthsTx, record) {
+  const affected = new Set();
+  for (const [mk, txs] of Object.entries(monthsTx)) {
+    const i = txs.findIndex((t) => t.id === record.id);
+    if (i >= 0) { txs.splice(i, 1); affected.add(mk); }
+  }
+  const mk = monthKeyOf(record.date);
+  (monthsTx[mk] || (monthsTx[mk] = [])).push(record);
+  affected.add(mk);
+  return [...affected];
+}
+/* monthly-storage:end */
+
+function normalizeIndex(raw) {
   const s = JSON.parse(JSON.stringify(raw || {}));
+  s.schemaVersion = 2;
+  s.storage = "monthly";
   s.baseCurrency = s.baseCurrency || "HKD";
   s.accounts = s.accounts || [];
-  s.transactions = s.transactions || [];
   s.exchangeRates = s.exchangeRates || [];
   s.budgets = s.budgets || [];
   s.recurring = s.recurring || [];
+  s.months = s.months || {};
+  s.nextTransactionId = s.nextTransactionId || 1;
+  delete s.transactions;
   recomputeBalances(s);
   return s;
 }
 
-/* Balances are derived: opening + transactions. Kept in balanceCents so the
-   stored JSON stays compatible with the Muse app/export shape. */
+/* Refresh derived balanceCents on accounts from index aggregates. */
 function recomputeBalances(s) {
-  for (const a of s.accounts) a.balanceCents = a.openingBalanceCents || 0;
-  const byId = Object.fromEntries(s.accounts.map((a) => [a.id, a]));
-  for (const t of s.transactions) {
-    const acc = byId[t.accountId];
-    if (!acc) continue;
-    if (t.kind === "expense") acc.balanceCents -= t.amountCents;
-    else if (t.kind === "income") acc.balanceCents += t.amountCents;
-    else if (t.kind === "adjustment") acc.balanceCents += t.amountCents; // signed
-    else if (t.kind === "transfer") {
-      acc.balanceCents -= t.amountCents;
-      const counter = byId[t.counterAccountId];
-      if (counter) counter.balanceCents += (t.counterAmountCents ?? t.amountCents);
-    }
-  }
+  const balances = balancesFromIndex(s);
+  for (const a of s.accounts) a.balanceCents = balances[a.id] ?? (a.openingBalanceCents || 0);
+}
+
+/* Recompute one month's aggregates in the index from its loaded cache. */
+function refreshMonthAggregates(mk) {
+  const cached = monthCache.get(mk);
+  const prev = state.months[mk] || {};
+  state.months[mk] = {
+    fileId: cached ? cached.fileId : (prev.fileId ?? null),
+    fileName: monthFileName(mk),
+    ...computeMonthAggregates(cached ? cached.transactions : [],
+      state.accounts, state.baseCurrency, rateToBase)
+  };
+  recomputeBalances(state);
+}
+
+function monthAggregate(mk) {
+  return state.months[mk] || {count: 0, incomeBaseCents: 0, expenseBaseCents: 0,
+    categoryExpenseBaseCents: {}, accountDeltas: {}, accountTxCounts: {},
+    accountFlowBaseCents: {}};
 }
 
 /* Rate: base currency per 1 unit of `currency`. null if unknown. */
@@ -102,58 +259,23 @@ function missingRateCurrencies() {
 
 /* ---------------- persistence: demo / Drive ---------------- */
 
-function saveDemo() {
-  localStorage.setItem(LS_DATA, JSON.stringify(state));
-  setStatus("Demo mode · saved in this browser " + new Date().toLocaleTimeString());
-}
-
-function initTokenClient() {
-  return new Promise((resolve, reject) => {
-    const tryInit = () => {
-      if (window.google && google.accounts && google.accounts.oauth2) {
-        tokenClient = google.accounts.oauth2.initTokenClient({
-          client_id: CONFIG.GOOGLE_CLIENT_ID,
-          scope: "https://www.googleapis.com/auth/drive.file",
-          callback: () => {},
-          error_callback: () => {}
-        });
-        resolve();
-      } else if (Date.now() - start > 10000) {
-        reject(new Error("Google Identity Services failed to load."));
-      } else setTimeout(tryInit, 150);
-    };
-    const start = Date.now();
-    tryInit();
-  });
-}
-
-/* Get a valid access token. Tries silently first, falls back to interactive. */
-function getToken(interactive) {
-  if (accessToken && Date.now() < tokenExpiry - 60000) {
-    return Promise.resolve(accessToken);
+/* Demo keeps one localStorage blob in the old combined shape; in memory
+   it uses the same index + month cache as Drive mode. */
+function combinedData() {
+  const transactions = [];
+  for (const mk of Object.keys(state.months).sort()) {
+    const cached = monthCache.get(mk);
+    if (cached) transactions.push(...cached.transactions);
   }
-  const request = (prompt) => new Promise((resolve, reject) => {
-    tokenClient.callback = (resp) => {
-      if (resp && resp.access_token) {
-        accessToken = resp.access_token;
-        tokenExpiry = Date.now() + (resp.expires_in || 3600) * 1000;
-        // Survive a page refresh within the tab session (token ~1h).
-        try {
-          sessionStorage.setItem(SS_TOKEN,
-            JSON.stringify({token: accessToken, expiry: tokenExpiry}));
-          localStorage.setItem(LS_SIGNED_IN, "1");
-        } catch (e) { /* storage unavailable; in-memory only */ }
-        resolve(accessToken);
-      } else reject(new Error((resp && resp.error) || "Sign-in failed"));
-    };
-    tokenClient.error_callback = (err) =>
-      reject(new Error((err && err.type) || "Sign-in popup closed"));
-    tokenClient.requestAccessToken({prompt});
-  });
-  // prompt:"" lets Google skip the consent screen once access is granted;
-  // only fall back to forced consent if that fails (e.g. first sign-in).
-  if (interactive) return request("").catch(() => request("consent"));
-  return request("").catch(() => request("consent"));
+  return {baseCurrency: state.baseCurrency, accounts: state.accounts,
+    transactions, exchangeRates: state.exchangeRates,
+    budgets: state.budgets, recurring: state.recurring,
+    nextTransactionId: state.nextTransactionId};
+}
+function saveDemo() {
+  localStorage.setItem(LS_DATA, JSON.stringify(combinedData()));
+  dirtyMonths.clear(); indexDirty = false;
+  setStatus("Demo mode · saved in this browser " + new Date().toLocaleTimeString());
 }
 
 /* Restore a still-valid token saved before a refresh. */
@@ -167,26 +289,6 @@ function restoreToken() {
     }
   } catch (e) { /* ignore */ }
   return false;
-}
-
-/* Silent re-auth without any popup UI; rejects if interaction is needed. */
-function silentToken() {
-  return new Promise((resolve, reject) => {
-    tokenClient.callback = (resp) => {
-      if (resp && resp.access_token) {
-        accessToken = resp.access_token;
-        tokenExpiry = Date.now() + (resp.expires_in || 3600) * 1000;
-        try {
-          sessionStorage.setItem(SS_TOKEN,
-            JSON.stringify({token: accessToken, expiry: tokenExpiry}));
-        } catch (e) { /* ignore */ }
-        resolve(accessToken);
-      } else reject(new Error((resp && resp.error) || "Silent sign-in failed"));
-    };
-    tokenClient.error_callback = (err) =>
-      reject(new Error((err && err.type) || "Silent sign-in failed"));
-    tokenClient.requestAccessToken({prompt: "none"});
-  });
 }
 
 /* Full-page redirect sign-in for webviews that block popups
@@ -252,27 +354,28 @@ async function driveFetch(url, options = {}, retry = true) {
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3";
 
-async function findDataFile() {
+async function findFileByName(name) {
   const q = encodeURIComponent(
-    "name = '" + CONFIG.DATA_FILE_NAME.replace(/'/g, "\\'") + "' and trashed = false");
+    "name = '" + name.replace(/'/g, "\\'") + "' and trashed = false");
   const resp = await driveFetch(
     DRIVE_API + "/files?q=" + q + "&fields=files(id,name,modifiedTime,version)");
   const data = await resp.json();
   return (data.files || [])[0] || null;
 }
+const findDataFile = () => findFileByName(CONFIG.DATA_FILE_NAME);
 
-async function downloadDataFile(fileId) {
+async function downloadJsonFile(fileId) {
   const resp = await driveFetch(DRIVE_API + "/files/" + fileId + "?alt=media");
   return resp.json();
 }
 
-async function createDataFile(seed) {
+async function createDriveFile(name, content) {
   const boundary = "met-" + Math.random().toString(36).slice(2);
   const body =
     "--" + boundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" +
-    JSON.stringify({name: CONFIG.DATA_FILE_NAME, mimeType: "application/json"}) +
+    JSON.stringify({name, mimeType: "application/json"}) +
     "\r\n--" + boundary + "\r\nContent-Type: application/json\r\n\r\n" +
-    JSON.stringify(seed, null, 2) +
+    JSON.stringify(content, null, 2) +
     "\r\n--" + boundary + "--";
   const resp = await driveFetch(
     DRIVE_UPLOAD + "/files?uploadType=multipart&fields=id,modifiedTime,version",
@@ -282,33 +385,104 @@ async function createDataFile(seed) {
   return resp.json();
 }
 
+async function updateDriveFile(fileId, content) {
+  const resp = await driveFetch(
+    DRIVE_UPLOAD + "/files/" + fileId +
+      "?uploadType=media&fields=id,modifiedTime,version",
+    {method: "PATCH",
+     headers: {"Content-Type": "application/json"},
+     body: JSON.stringify(content, null, 2)});
+  return resp.json();
+}
+
 async function fetchMeta(fileId) {
   const resp = await driveFetch(
     DRIVE_API + "/files/" + fileId + "?fields=id,modifiedTime,version");
   return resp.json();
 }
 
-/* Save to Drive, checking first whether someone else (e.g. Muse inserting a
-   transaction) changed the file since we loaded it. */
-async function saveToDrive(force = false) {
+const metaChanged = (meta, known) => !!known &&
+  (String(meta.version) !== String(known.version) ||
+   meta.modifiedTime !== known.modifiedTime);
+
+/* Load one month's transactions on demand (cached). A month with no
+   index entry / no file yet loads as empty and its file is only created
+   lazily on first save. Demo mode: every month is already in cache. */
+function loadMonth(mk) {
+  if (monthCache.has(mk)) return Promise.resolve(monthCache.get(mk));
+  if (monthLoading.has(mk)) return monthLoading.get(mk);
+  const promise = (async () => {
+    const entry = state.months[mk];
+    if (mode === "demo" || !entry || !entry.fileId) {
+      const empty = {transactions: [], fileId: entry ? entry.fileId : null, meta: null};
+      monthCache.set(mk, empty);
+      return empty;
+    }
+    setStatus("Loading " + mk + "…");
+    const [raw, meta] = await Promise.all([
+      downloadJsonFile(entry.fileId), fetchMeta(entry.fileId)]);
+    const cached = {transactions: (raw && raw.transactions) || [],
+      fileId: entry.fileId, meta};
+    monthCache.set(mk, cached);
+    setStatus("Loaded " + mk + " " + new Date().toLocaleTimeString());
+    return cached;
+  })();
+  monthLoading.set(mk, promise);
+  promise.catch(() => {}).finally(() => monthLoading.delete(mk));
+  return promise;
+}
+const ensureMonths = (mks) => Promise.all([...new Set(mks)].map(loadMonth));
+
+/* Save dirty month files, then the index. Before writing anything,
+   re-check modifiedTime/version of the index and every dirty month
+   file; if someone else (e.g. Muse inserting a transaction) changed
+   one, show the conflict banner and write nothing. */
+let saveChain = Promise.resolve();
+function saveToDrive(force = false) {
+  const run = saveChain.then(() => doSaveToDrive(force));
+  saveChain = run.catch(() => {});
+  return run;
+}
+async function doSaveToDrive(force = false) {
   if (!driveFileId) throw new Error("No Drive file yet — sign in first.");
-  if (!force && driveMeta) {
-    const meta = await fetchMeta(driveFileId);
-    if (String(meta.version) !== String(driveMeta.version) ||
-        meta.modifiedTime !== driveMeta.modifiedTime) {
-      showConflict(meta);
-      setStatus("⚠ Drive file changed elsewhere — not saved yet");
-      return false;
+  const monthsToSave = [...dirtyMonths];
+  if (!force) {
+    const checks = [];
+    if (indexDirty || monthsToSave.length) {
+      checks.push(fetchMeta(driveFileId).then((meta) => ({meta, known: driveMeta})));
+    }
+    for (const mk of monthsToSave) {
+      const cached = monthCache.get(mk);
+      if (cached && cached.fileId && cached.meta) {
+        checks.push(fetchMeta(cached.fileId)
+          .then((meta) => ({meta, known: cached.meta})));
+      }
+    }
+    for (const {meta, known} of await Promise.all(checks)) {
+      if (metaChanged(meta, known)) {
+        showConflict(meta);
+        setStatus("⚠ Drive file changed elsewhere — not saved yet");
+        return false;
+      }
     }
   }
+  for (const mk of monthsToSave) {
+    const cached = monthCache.get(mk);
+    if (!cached) continue;
+    const content = {schemaVersion: 2, month: mk, transactions: cached.transactions};
+    if (cached.fileId) {
+      cached.meta = await updateDriveFile(cached.fileId, content);
+    } else if (cached.transactions.length) {
+      const created = await createDriveFile(monthFileName(mk), content);
+      cached.fileId = created.id;
+      cached.meta = created;
+    }
+    refreshMonthAggregates(mk);
+    dirtyMonths.delete(mk);
+  }
   recomputeBalances(state);
-  const resp = await driveFetch(
-    DRIVE_UPLOAD + "/files/" + driveFileId +
-      "?uploadType=media&fields=id,modifiedTime,version",
-    {method: "PATCH",
-     headers: {"Content-Type": "application/json"},
-     body: JSON.stringify(state, null, 2)});
-  driveMeta = await resp.json();
+  driveMeta = await updateDriveFile(driveFileId, state);
+  indexDirty = false;
   hideConflict();
   setStatus("Saved to Drive " + new Date().toLocaleTimeString());
   return true;
@@ -316,15 +490,22 @@ async function saveToDrive(force = false) {
 
 function showConflict(meta) {
   $("#conflict-text").textContent =
-    "The Drive data file changed since you loaded it (modified " +
+    "A Drive data file changed since you loaded it (modified " +
     new Date(meta.modifiedTime).toLocaleString() +
     "). Reload to see the newer records, or overwrite with your copy.";
   $("#conflict-banner").hidden = false;
 }
 function hideConflict() { $("#conflict-banner").hidden = true; }
 
-/* Persist after every mutation; debounced for Drive. */
-function persist() {
+/* Persist after every mutation. `months` = month keys whose transaction
+   files changed; the index (accounts/settings/aggregates) is saved too.
+   Debounced for Drive; dirty flags accumulate across rapid edits. */
+function persist(months = []) {
+  for (const mk of months) {
+    dirtyMonths.add(mk);
+    refreshMonthAggregates(mk);
+  }
+  indexDirty = true;
   recomputeBalances(state);
   renderAll();
   if (mode === "demo") { saveDemo(); return; }
@@ -337,34 +518,73 @@ function persist() {
 
 async function loadFromDrive() {
   setStatus("Loading from Drive…");
-  let file = await findDataFile();
+  monthCache = new Map();
+  monthLoading = new Map();
+  dirtyMonths = new Set();
+  indexDirty = false;
+  const file = await findDataFile();
   if (!file) {
     setStatus("First sign-in: creating " + CONFIG.DATA_FILE_NAME + " in Drive…");
-    const created = await createDataFile(normalizeState(EMPTY_DATA));
+    state = normalizeIndex(splitCombinedData(EMPTY_DATA).index);
+    const created = await createDriveFile(CONFIG.DATA_FILE_NAME, state);
     driveFileId = created.id;
     driveMeta = created;
-    state = normalizeState(EMPTY_DATA);
   } else {
     driveFileId = file.id;
     driveMeta = file;
-    state = normalizeState(await downloadDataFile(file.id));
+    const raw = await downloadJsonFile(file.id);
+    if (isMonthlyIndex(raw)) {
+      state = normalizeIndex(raw);
+    } else {
+      // Migration: old single-file shape -> monthly files + index.
+      // Month files are written first, then the index replaces the old
+      // file, so a failure midway leaves the original data intact and
+      // migration simply retries on next sign-in.
+      setStatus("Migrating data to one file per month…");
+      const {index, monthsTx} = splitCombinedData(raw);
+      state = normalizeIndex(index);
+      for (const [mk, txs] of Object.entries(monthsTx)) {
+        if (!txs.length) continue;
+        const content = {schemaVersion: 2, month: mk, transactions: txs};
+        const existing = await findFileByName(monthFileName(mk));
+        let meta;
+        if (existing) {
+          meta = await updateDriveFile(existing.id, content);
+          state.months[mk].fileId = existing.id;
+        } else {
+          meta = await createDriveFile(monthFileName(mk), content);
+          state.months[mk].fileId = meta.id;
+        }
+        monthCache.set(mk, {transactions: txs,
+          fileId: state.months[mk].fileId, meta});
+      }
+      recomputeBalances(state);
+      driveMeta = await updateDriveFile(driveFileId, state);
+      setStatus("Migration done: " + Object.keys(monthsTx).length +
+        " month file(s)");
+    }
   }
   localStorage.setItem(LS_FILE_ID, driveFileId);
   hideConflict();
+  // Startup loads only the index + current month.
+  txMonth = monthKeyOf(todayISO());
+  await loadMonth(txMonth);
   setStatus("Loaded from Drive " + new Date().toLocaleTimeString());
   showApp();
 }
 
 /* ---------------- rendering ---------------- */
 
-function monthKey(dateStr) { return String(dateStr).slice(0, 7); }
+const monthKey = monthKeyOf;
 function txBaseCents(t) {
-  if (t.baseCurrency === state.baseCurrency && t.baseAmountCents != null) {
-    return t.baseAmountCents;
-  }
-  const acc = accountById(t.accountId);
-  return toBaseCents(t.amountCents, acc ? acc.currency : state.baseCurrency) || 0;
+  return txBaseCentsPure(t,
+    Object.fromEntries(state.accounts.map((a) => [a.id, a])),
+    state.baseCurrency, rateToBase);
 }
+const loadedTx = (mk) => {
+  const cached = monthCache.get(mk);
+  return cached ? cached.transactions : null;
+};
 
 function renderOverview() {
   let assets = 0, owed = 0, net = 0;
@@ -375,13 +595,8 @@ function renderOverview() {
     if (a.type === "credit") owed += -Math.min(base, 0);
     else assets += base;
   }
-  const mk = monthKey(todayISO());
-  let income = 0, expense = 0;
-  for (const t of state.transactions) {
-    if (monthKey(t.date) !== mk) continue;
-    if (t.kind === "income") income += txBaseCents(t);
-    if (t.kind === "expense") expense += txBaseCents(t);
-  }
+  const agg = monthAggregate(monthKey(todayISO()));
+  const income = agg.incomeBaseCents, expense = agg.expenseBaseCents;
   const missing = missingRateCurrencies();
   $("#tab-overview").innerHTML = `
     ${missing.length ? `<p class="error">Missing exchange rate for
@@ -458,14 +673,25 @@ function txRow(t) {
 }
 
 function renderTransactions() {
+  if (!txMonth) txMonth = monthKey(todayISO());
+  const picker = $("#tx-month");
+  if (picker && picker.value !== txMonth) picker.value = txMonth;
   const q = ($("#tx-search").value || "").toLowerCase();
   const accFilter = $("#tx-filter-account").value;
-  const rows = [...state.transactions]
-    .sort((a, b) => String(b.date).localeCompare(String(a.date)) || b.id - a.id)
-    .filter((t) => !accFilter || t.accountId === Number(accFilter))
-    .filter((t) => !q || (t.category + " " + (t.note || "")).toLowerCase().includes(q));
-  $("#tx-list").innerHTML = rows.map(txRow).join("") ||
-    '<p class="empty">No transactions.</p>';
+  const txs = loadedTx(txMonth);
+  if (txs === null) {
+    $("#tx-list").innerHTML = '<p class="empty">Loading ' + esc(txMonth) + '…</p>';
+    loadMonth(txMonth).then(renderTransactions)
+      .catch((e) => { $("#tx-list").innerHTML =
+        '<p class="error">Could not load ' + esc(txMonth) + ": " + esc(e.message) + "</p>"; });
+  } else {
+    const rows = [...txs]
+      .sort((a, b) => String(b.date).localeCompare(String(a.date)) || b.id - a.id)
+      .filter((t) => !accFilter || t.accountId === Number(accFilter))
+      .filter((t) => !q || (t.category + " " + (t.note || "")).toLowerCase().includes(q));
+    $("#tx-list").innerHTML = rows.map(txRow).join("") ||
+      '<p class="empty">No transactions in ' + esc(txMonth) + '.</p>';
+  }
   const sel = $("#tx-filter-account");
   const current = sel.value;
   sel.innerHTML = '<option value="">All accounts</option>' + state.accounts
@@ -477,36 +703,27 @@ function renderReports() {
   const input = $("#report-month");
   if (!input.value) input.value = monthKey(todayISO());
   const mk = input.value;
-  const txs = state.transactions.filter((t) => monthKey(t.date) === mk);
-  let income = 0, expense = 0;
-  const byCategory = {}, byAccount = {};
-  for (const t of txs) {
-    const base = txBaseCents(t);
-    if (t.kind === "income") income += base;
-    if (t.kind === "expense") {
-      expense += base;
-      byCategory[t.category] = (byCategory[t.category] || 0) + base;
-    }
-    if (t.kind === "income" || t.kind === "expense") {
-      const a = byAccount[t.accountId] || (byAccount[t.accountId] = {in: 0, out: 0});
-      if (t.kind === "income") a.in += base; else a.out += base;
-    }
+  if (loadedTx(mk) === null && mode !== "demo") {
+    $("#report-body").innerHTML = '<p class="empty">Loading ' + esc(mk) + '…</p>';
+    loadMonth(mk).then(renderReports)
+      .catch((e) => { $("#report-body").innerHTML =
+        '<p class="error">Could not load ' + esc(mk) + ": " + esc(e.message) + "</p>"; });
+    return;
   }
+  const agg = monthAggregate(mk);
+  const income = agg.incomeBaseCents, expense = agg.expenseBaseCents;
+  const byCategory = agg.categoryExpenseBaseCents || {};
+  const byAccount = agg.accountFlowBaseCents || {};
   const catRows = Object.entries(byCategory).sort((a, b) => b[1] - a[1]);
   const maxCat = Math.max(1, ...catRows.map(([, v]) => v));
-  // Last 6 months summary
+  // Last 6 months summary from index aggregates only (no downloads).
   const months = [];
   const now = new Date();
   for (let i = 5; i >= 0; i--) {
     const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
     const key = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
-    let mi = 0, me = 0;
-    for (const t of state.transactions) {
-      if (monthKey(t.date) !== key) continue;
-      if (t.kind === "income") mi += txBaseCents(t);
-      if (t.kind === "expense") me += txBaseCents(t);
-    }
-    months.push({key, mi, me});
+    const a = monthAggregate(key);
+    months.push({key, mi: a.incomeBaseCents, me: a.expenseBaseCents});
   }
   $("#report-body").innerHTML = `
     <div class="cards">
@@ -537,13 +754,7 @@ function renderReports() {
 }
 
 function renderBudgets() {
-  const mk = monthKey(todayISO());
-  const spent = {};
-  for (const t of state.transactions) {
-    if (t.kind === "expense" && monthKey(t.date) === mk) {
-      spent[t.category] = (spent[t.category] || 0) + txBaseCents(t);
-    }
-  }
+  const spent = monthAggregate(monthKey(todayISO())).categoryExpenseBaseCents || {};
   $("#budget-list").innerHTML = state.budgets.map((b) => {
     const used = spent[b.category] || 0;
     const pct = b.monthlyLimitCents ? used / b.monthlyLimitCents * 100 : 0;
@@ -579,13 +790,8 @@ function recurringOccurrences(item, fromISO, toISO) {
 function renderForecast() {
   const today = todayISO();
   const now = new Date();
-  const mk = monthKey(today);
-  let spentMTD = 0, incomeMTD = 0;
-  for (const t of state.transactions) {
-    if (monthKey(t.date) !== mk) continue;
-    if (t.kind === "expense") spentMTD += txBaseCents(t);
-    if (t.kind === "income") incomeMTD += txBaseCents(t);
-  }
+  const agg = monthAggregate(monthKey(today));
+  const spentMTD = agg.expenseBaseCents, incomeMTD = agg.incomeBaseCents;
   const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
   const pace = Math.round(spentMTD / now.getDate() * daysInMonth);
   let net = 0;
@@ -640,10 +846,12 @@ function renderSettings() {
         <div class="meta">as of ${esc(r.asOfDate)}</div></div>
       <button class="small danger" data-action="delete-rate" data-id="${r.id}" type="button">Delete</button>
     </div>`).join("") || '<p class="empty">No rates yet.</p>';
+  const monthCount = Object.keys(state.months).length;
   $("#storage-info").textContent = mode === "demo"
     ? "Demo mode: data in this browser's localStorage only."
-    : "Drive file: " + CONFIG.DATA_FILE_NAME +
-      (driveMeta ? " · last synced version " + driveMeta.version : "");
+    : "Drive: index " + CONFIG.DATA_FILE_NAME + " + " + monthCount +
+      " month file(s) (money-expense-tracker-YYYY-MM.json), loaded on demand" +
+      (driveMeta ? " · index version " + driveMeta.version : "");
   $("#reload-btn").disabled = mode === "demo";
 }
 
@@ -684,11 +892,11 @@ function openForm(title, fields, onSubmit) {
     `<datalist id="category-list">${CATEGORIES.map((c) => `<option value="${esc(c)}">`).join("")}</datalist>`;
   const dialog = $("#form-dialog");
   const form = $("#form");
-  form.onsubmit = (e) => {
+  form.onsubmit = async (e) => {
     e.preventDefault();
     const data = Object.fromEntries(new FormData(form).entries());
     try {
-      onSubmit(data);
+      await onSubmit(data);
       dialog.close();
     } catch (err) {
       $("#form-error").textContent = err.message;
@@ -728,7 +936,7 @@ function txForm(existing) {
     {name: "category", label: "Category", value: t.category, list: "category-list"},
     {name: "date", label: "Date", type: "date", value: t.date, required: true},
     {name: "note", label: "Note", value: t.note || ""}
-  ], (d) => {
+  ], async (d) => {
     const account = accountById(Number(d.accountId));
     if (!account) throw new Error("Choose an account first (add one in Accounts).");
     const originalAmountCents = parseMoney(d.amount);
@@ -762,7 +970,7 @@ function txForm(existing) {
       if (!(counterAmountCents > 0)) throw new Error("Destination amount must be positive.");
     }
     const record = {
-      id: existing ? existing.id : nextId(state.transactions),
+      id: existing ? existing.id : state.nextTransactionId,
       accountId: account.id, kind: d.kind, amountCents,
       originalAmountCents, currency: entered, rateToAccount,
       rateToBase: rBase ?? 1, rateDate: d.date,
@@ -770,9 +978,19 @@ function txForm(existing) {
       counterAccountId, counterAmountCents,
       category: d.category || "Other", date: d.date, note: d.note || ""
     };
-    if (existing) Object.assign(existing, record);
-    else state.transactions.push(record);
-    persist();
+    // Load the destination month (and the source month on a cross-month
+    // edit) before mutating, so saving never clobbers unloaded records.
+    const targetMonth = monthKeyOf(record.date);
+    const sourceMonth = existing ? monthKeyOf(existing.date) : targetMonth;
+    await ensureMonths([sourceMonth, targetMonth]);
+    const monthsTx = {};
+    for (const mk of [sourceMonth, targetMonth]) {
+      monthsTx[mk] = monthCache.get(mk).transactions;
+    }
+    const affected = moveTransaction(monthsTx, record);
+    if (!existing) state.nextTransactionId++;
+    txMonth = targetMonth;
+    persist(affected);
   });
 }
 
@@ -822,14 +1040,16 @@ function reconcileForm(account) {
      type: "number", step: "0.01", required: true,
      value: account.balanceCents / 100},
     {name: "date", label: "Date", type: "date", value: todayISO(), required: true}
-  ], (d) => {
+  ], async (d) => {
     const statementCents = parseMoney(d.statement);
     if (!Number.isFinite(statementCents)) throw new Error("Enter the statement balance.");
     const diff = statementCents - account.balanceCents;
     account.lastReconciledDate = d.date;
     if (diff !== 0) {
-      state.transactions.push({
-        id: nextId(state.transactions), accountId: account.id,
+      const mk = monthKeyOf(d.date);
+      await loadMonth(mk);
+      monthCache.get(mk).transactions.push({
+        id: state.nextTransactionId++, accountId: account.id,
         kind: "adjustment", amountCents: diff, // signed
         originalAmountCents: Math.abs(diff), currency: account.currency,
         rateToAccount: 1, rateToBase: rateToBase(account.currency) ?? 1,
@@ -840,8 +1060,10 @@ function reconcileForm(account) {
         category: "Reconciliation", date: d.date,
         note: "Balancing adjustment to statement " + fmt(statementCents, account.currency)
       });
+      persist([mk]);
+    } else {
+      persist();
     }
-    persist();
   });
 }
 
@@ -1071,9 +1293,23 @@ function parseCsvCurrency(cell) {
   return code ? code[0] : null;
 }
 
+/* Month keys touched by CSV rows (parseable dates), so monthly storage
+   only loads/saves those months. */
+function csvAffectedMonths(rows) {
+  if (!rows.length) return [];
+  const cols = detectCsvColumns(rows[0]);
+  const months = new Set();
+  for (const row of rows.slice(1)) {
+    const date = parseCsvDate(String(row[cols.date] ?? "").trim());
+    if (date) months.add(date.slice(0, 7));
+  }
+  return [...months].sort();
+}
+
 /* Append CSV rows to `data` (mutated). Returns summary counts.
-   rateLookup(currency) -> base-per-unit rate or null (1 for base). */
-function importCsvRows(data, rows, rateLookup) {
+   rateLookup(currency) -> base-per-unit rate or null (1 for base).
+   allocateId() supplies transaction ids; defaults to max+1 in `data`. */
+function importCsvRows(data, rows, rateLookup, allocateId) {
   if (!rows.length) throw new Error("CSV file is empty.");
   const cols = detectCsvColumns(rows[0]);
   const summary = {imported: 0, skippedDuplicates: 0, failed: 0, createdAccounts: []};
@@ -1169,7 +1405,8 @@ function importCsvRows(data, rows, rateLookup) {
       seen.add(key);
 
       data.transactions.push({
-        id: nextId(data.transactions), accountId: account.id, kind,
+        id: allocateId ? allocateId() : nextId(data.transactions),
+        accountId: account.id, kind,
         amountCents, originalAmountCents, currency: entered, rateToAccount,
         rateToBase: rBase ?? 1, rateDate: date, baseAmountCents,
         baseCurrency: data.baseCurrency, counterAccountId, counterAmountCents,
@@ -1184,9 +1421,27 @@ function importCsvRows(data, rows, rateLookup) {
 }
 /* csv-import:end */
 
-function importCsvText(text) {
-  const summary = importCsvRows(state, parseCSV(text), rateToBase);
-  persist();
+async function importCsvText(text) {
+  const rows = parseCSV(text);
+  const affected = csvAffectedMonths(rows);
+  // Load only the months the CSV touches (for dedupe); other months are
+  // neither downloaded nor rewritten.
+  await ensureMonths(affected);
+  const working = {
+    baseCurrency: state.baseCurrency,
+    accounts: state.accounts,
+    transactions: affected.flatMap((mk) => monthCache.get(mk).transactions)
+  };
+  const summary = importCsvRows(working, rows, rateToBase,
+    () => state.nextTransactionId++);
+  const byMonth = groupTransactionsByMonth(working.transactions);
+  const changed = [];
+  for (const mk of affected) {
+    const txs = byMonth[mk] || [];
+    if (txs.length !== monthCache.get(mk).transactions.length) changed.push(mk);
+    monthCache.get(mk).transactions = txs;
+  }
+  persist(changed);
   const lines = [
     "CSV import finished:",
     "Imported: " + summary.imported,
@@ -1200,20 +1455,54 @@ function importCsvText(text) {
   setStatus("CSV imported: " + summary.imported + " records");
 }
 
+/* JSON import replaces everything: split into monthly files, empty any
+   month files the import no longer has, then save the new index. */
+async function replaceAllData(raw) {
+  const {index, monthsTx} = splitCombinedData(raw);
+  const oldMonths = {...state.months};
+  state = normalizeIndex(index);
+  for (const [mk, entry] of Object.entries(oldMonths)) {
+    if (!monthsTx[mk] && entry.fileId) {
+      // Month dropped by the import: keep an empty file + zeroed entry
+      // in cache so persist() empties it in Drive instead of orphaning
+      // stale transactions.
+      const prevMeta = (monthCache.get(mk) || {}).meta || null;
+      monthCache.set(mk, {transactions: [], fileId: entry.fileId, meta: prevMeta});
+      state.months[mk] = {fileId: entry.fileId, fileName: monthFileName(mk),
+        ...computeMonthAggregates([], state.accounts, state.baseCurrency, rateToBase)};
+    }
+  }
+  const changed = [];
+  for (const [mk, txs] of Object.entries(monthsTx)) {
+    const old = oldMonths[mk];
+    const prevMeta = (monthCache.get(mk) || {}).meta || null;
+    monthCache.set(mk, {transactions: txs,
+      fileId: old ? old.fileId : null, meta: prevMeta});
+    changed.push(mk);
+  }
+  for (const mk of Object.keys(oldMonths)) {
+    if (!monthsTx[mk] && oldMonths[mk].fileId) changed.push(mk);
+  }
+  txMonth = monthKeyOf(todayISO());
+  if (!monthCache.has(txMonth)) {
+    monthCache.set(txMonth, {transactions: [], fileId: null, meta: null});
+  }
+  persist(changed);
+}
+
 async function handleImportFile(file) {
   if (!file) return;
   try {
     const text = await file.text();
     const isCsv = /\.csv$/i.test(file.name) ||
       !/^\s*[{[]/.test(text.replace(/^\uFEFF/, ""));
-    if (isCsv) { importCsvText(text); return; }
+    if (isCsv) { await importCsvText(text); return; }
     const raw = JSON.parse(text);
     if (!Array.isArray(raw.accounts) || !Array.isArray(raw.transactions)) {
       throw new Error("Not a Money Expense Tracker export (missing accounts/transactions).");
     }
     if (!confirm("Replace current data with the imported file?")) return;
-    state = normalizeState(raw);
-    persist();
+    await replaceAllData(raw);
     setStatus("Imported " + file.name);
   } catch (err) {
     alert("Import failed: " + err.message);
@@ -1232,7 +1521,15 @@ function showApp() {
 function startDemo() {
   mode = "demo";
   const saved = localStorage.getItem(LS_DATA);
-  state = normalizeState(saved ? JSON.parse(saved) : EMPTY_DATA);
+  const {index, monthsTx} = splitCombinedData(
+    saved ? JSON.parse(saved) : EMPTY_DATA);
+  state = normalizeIndex(index);
+  monthCache = new Map(Object.entries(monthsTx).map(([mk, txs]) =>
+    [mk, {transactions: txs, fileId: null, meta: null}]));
+  txMonth = monthKeyOf(todayISO());
+  if (!monthCache.has(txMonth)) {
+    monthCache.set(txMonth, {transactions: [], fileId: null, meta: null});
+  }
   setStatus("Demo mode · data in this browser only");
   showApp();
 }
@@ -1243,13 +1540,22 @@ document.addEventListener("click", (e) => {
   const id = Number(btn.dataset.id);
   const action = btn.dataset.action;
   const confirmDelete = (what) => confirm("Delete this " + what + "?");
-  if (action === "edit-tx") txForm(state.transactions.find((t) => t.id === id));
-  else if (action === "delete-tx" && confirmDelete("transaction")) {
-    state.transactions = state.transactions.filter((t) => t.id !== id); persist();
+  if (action === "edit-tx") {
+    const txs = loadedTx(txMonth) || [];
+    txForm(txs.find((t) => t.id === id));
+  } else if (action === "delete-tx" && confirmDelete("transaction")) {
+    const cached = monthCache.get(txMonth);
+    if (cached) {
+      cached.transactions = cached.transactions.filter((t) => t.id !== id);
+      persist([txMonth]);
+    }
   } else if (action === "edit-account") accountForm(accountById(id));
   else if (action === "reconcile") reconcileForm(accountById(id));
   else if (action === "delete-account") {
-    if (state.transactions.some((t) => t.accountId === id || t.counterAccountId === id)) {
+    // Guard from index aggregates: no need to load every month.
+    const txCount = Object.values(state.months).reduce(
+      (n, entry) => n + ((entry.accountTxCounts || {})[id] || 0), 0);
+    if (txCount > 0) {
       alert("This account has transactions — delete or move them first.");
     } else if (confirmDelete("account")) {
       state.accounts = state.accounts.filter((a) => a.id !== id); persist();
@@ -1282,18 +1588,42 @@ $("#add-recurring-btn").onclick = () => recurringForm(null);
 $("#add-rate-btn").onclick = () => rateForm();
 $("#tx-search").oninput = renderTransactions;
 $("#tx-filter-account").onchange = renderTransactions;
+$("#tx-month").onchange = (e) => {
+  if (!isMonthKey(e.target.value)) return;
+  txMonth = e.target.value;
+  renderTransactions(); // loads that month on demand
+};
 $("#report-month").onchange = renderReports;
-$("#base-currency").onchange = (e) => { state.baseCurrency = e.target.value; persist(); };
+$("#base-currency").onchange = async (e) => {
+  // Base-currency aggregates are stored per month, so recompute them
+  // all: this is the one settings change that loads every month.
+  state.baseCurrency = e.target.value;
+  try {
+    await ensureMonths(Object.keys(state.months));
+    for (const mk of Object.keys(state.months)) refreshMonthAggregates(mk);
+  } catch (err) { setStatus("Could not recompute totals: " + err.message); }
+  persist();
+};
 
-$("#export-btn").onclick = () => {
+$("#export-btn").onclick = async () => {
+  // Export is the combined old shape, so load every month first.
+  setStatus("Loading all months for export…");
+  try {
+    await ensureMonths(Object.keys(state.months));
+  } catch (err) {
+    setStatus("Export failed: " + err.message);
+    return;
+  }
   const blob = new Blob([JSON.stringify(
-    {exportedAt: new Date().toISOString(), app: "Money Expense Tracker", ...state},
+    {exportedAt: new Date().toISOString(), app: "Money Expense Tracker",
+     ...combinedData()},
     null, 2)], {type: "application/json"});
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = "money-expense-tracker-export.json";
   a.click();
   URL.revokeObjectURL(a.href);
+  setStatus("Exported all months");
 };
 $("#import-file").onchange = async (e) => {
   await handleImportFile(e.target.files[0]);
@@ -1305,6 +1635,8 @@ $("#import-csv-file").onchange = async (e) => {
 };
 $("#save-btn").onclick = () => {
   if (mode === "demo") { saveDemo(); return; }
+  clearTimeout(pendingSave);
+  indexDirty = true;
   saveToDrive().catch((err) => setStatus("Save failed: " + err.message));
 };
 $("#reload-btn").onclick = () => {
@@ -1313,8 +1645,10 @@ $("#reload-btn").onclick = () => {
 };
 $("#conflict-reload").onclick = () =>
   loadFromDrive().catch((err) => setStatus("Reload failed: " + err.message));
-$("#conflict-overwrite").onclick = () =>
+$("#conflict-overwrite").onclick = () => {
+  clearTimeout(pendingSave);
   saveToDrive(true).catch((err) => setStatus("Save failed: " + err.message));
+};
 $("#conflict-dismiss").onclick = hideConflict;
 
 /* ---------------- init ---------------- */
