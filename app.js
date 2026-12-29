@@ -1006,7 +1006,6 @@ function renderOverview() {
 
 function accountRow(a) {
   const base = toBaseCents(a.balanceCents, a.currency);
-  const owedNote = a.type === "credit" && a.balanceCents < 0 ? " owed" : "";
   const extra = [
     a.type,
     a.creditLimitCents != null ? "limit " + fmt(a.creditLimitCents, a.currency) : "",
@@ -1018,7 +1017,7 @@ function accountRow(a) {
     <div class="grow"><div class="title">${esc(a.name)}</div>
       <div class="meta">${esc(extra)}</div></div>
     <div class="amount ${a.balanceCents < 0 ? "neg" : ""}">
-      ${fmt(Math.abs(a.balanceCents), a.currency)}${owedNote}
+      ${fmt(a.balanceCents, a.currency)}
       ${base !== null && a.currency !== state.baseCurrency
         ? `<div class="meta">≈ ${fmt(base)}</div>` : ""}
     </div>
@@ -1034,8 +1033,6 @@ function accountRow(a) {
 function accountMonthRow(a, mk, isCurrent) {
   const {beginCents, endCents} =
     accountBalancesForMonth(state.months, a, mk);
-  const owed = (cents) =>
-    a.type === "credit" && cents < 0 ? " owed" : "";
   const extra = [
     a.creditLimitCents != null ? "limit " + fmt(a.creditLimitCents, a.currency) : "",
     a.statementDay ? "statement day " + a.statementDay : "",
@@ -1052,9 +1049,9 @@ function accountMonthRow(a, mk, isCurrent) {
     <div class="grow"><div class="title">${esc(a.name)}</div>
       ${meta ? `<div class="meta">${esc(meta)}</div>` : ""}</div>
     <div class="amount ${beginCents < 0 ? "neg" : ""}">
-      ${fmt(beginCents, a.currency)}${owed(beginCents)}</div>
+      ${fmt(beginCents, a.currency)}</div>
     <div class="amount ${endCents < 0 ? "neg" : ""}">
-      ${fmt(endCents, a.currency)}${owed(endCents)}</div>
+      ${fmt(endCents, a.currency)}</div>
     <div class="account-actions">
       <button class="small" data-action="reconcile" data-id="${a.id}" type="button">Balance</button>
       <button class="small" data-action="edit-account" data-id="${a.id}" type="button">Edit</button>
