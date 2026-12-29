@@ -1011,6 +1011,17 @@ function renderOverview() {
     ${overviewAccountsHtml()}`;
 }
 
+/* Item rows: click/tap = edit (or open-register in Accounts),
+   swipe/drag left = delete. No Edit/Delete buttons. */
+function swipeWrap(inner, clickAction, deleteAction, id, label, grid) {
+  return `<div class="swipe-wrap${grid ? " grid" : ""}" tabindex="0"
+    role="button" data-action="${clickAction}" data-delete-action="${deleteAction}"
+    data-id="${id}" aria-label="${esc(label)} — activate to ${
+      clickAction === "open-register" ? "open register" : "edit"
+    }, swipe left to delete">
+    <div class="swipe-bg" aria-hidden="true">Delete</div>${inner}</div>`;
+}
+
 function accountRow(a) {
   const base = toBaseCents(a.balanceCents, a.currency);
   const extra = [
@@ -1020,7 +1031,7 @@ function accountRow(a) {
     a.dueDay ? "due day " + a.dueDay : "",
     a.lastReconciledDate ? "reconciled " + a.lastReconciledDate : ""
   ].filter(Boolean).join(" · ");
-  return `<div class="row">
+  return swipeWrap(`<div class="row swipe-inner">
     <div class="grow"><div class="title">${esc(a.name)}</div>
       <div class="meta">${esc(extra)}</div></div>
     <div class="amount ${a.balanceCents < 0 ? "neg" : ""}">
@@ -1028,9 +1039,7 @@ function accountRow(a) {
       ${base !== null && a.currency !== state.baseCurrency
         ? `<div class="meta">≈ ${fmt(base)}</div>` : ""}
     </div>
-    <button class="small" data-action="edit-account" data-id="${a.id}" type="button">Edit</button>
-    <button class="small danger" data-action="delete-account" data-id="${a.id}" type="button">Delete</button>
-  </div>`;
+  </div>`, "edit-account", "delete-account", a.id, a.name);
 }
 
 /* Accounts tab row for a selected month: Begin (opening + earlier
@@ -1051,19 +1060,15 @@ function accountMonthRow(a, mk, isCurrent) {
     baseBegin !== null && baseEnd !== null && (beginCents || endCents);
   const meta = [extra, showBase ? `≈ ${fmt(baseBegin)} → ${fmt(baseEnd)}` : ""]
     .filter(Boolean).join(" · ");
-  return `<div class="account-grid-row register-link" data-action="open-register"
-      data-id="${a.id}" title="Open account register">
+  return swipeWrap(`<div class="account-grid-row register-link swipe-inner"
+      title="Open account register">
     <div class="grow"><div class="title">${esc(a.name)}</div>
       ${meta ? `<div class="meta">${esc(meta)}</div>` : ""}</div>
     <div class="amount ${beginCents < 0 ? "neg" : ""}">
       ${fmt(beginCents, a.currency)}</div>
     <div class="amount ${endCents < 0 ? "neg" : ""}">
       ${fmt(endCents, a.currency)}</div>
-    <div class="account-actions">
-      <button class="small" data-action="edit-account" data-id="${a.id}" type="button">Edit</button>
-      <button class="small danger" data-action="delete-account" data-id="${a.id}" type="button">Delete</button>
-    </div>
-  </div>`;
+  </div>`, "open-register", "delete-account", a.id, a.name, true);
 }
 
 function renderAccounts() {
@@ -1094,19 +1099,17 @@ function renderAccounts() {
         <div class="day-title">${label} <span class="meta">(${accounts.length})</span></div>
         <div class="amount ${sub.beginBaseCents < 0 ? "neg" : ""}">${fmt(sub.beginBaseCents)}</div>
         <div class="amount ${sub.endBaseCents < 0 ? "neg" : ""}">${fmt(sub.endBaseCents)}</div>
-        <div></div>
       </div>` +
       accounts.map((a) => accountMonthRow(a, mk, isCurrent)).join("");
   }).join("");
   const headerHtml = state.accounts.length ? `<div class="account-grid-head account-grid-row">
       <div>Account</div><div class="amount">Begin</div>
-      <div class="amount">End</div><div></div>
+      <div class="amount">End</div>
     </div>
     <div class="account-grid-row account-grand-total">
       <div class="day-title">All accounts</div>
       <div class="amount ${totals.beginBaseCents < 0 ? "neg" : ""}">${fmt(totals.beginBaseCents)}</div>
       <div class="amount ${totals.endBaseCents < 0 ? "neg" : ""}">${fmt(totals.endBaseCents)}</div>
-      <div></div>
     </div>` : "";
   $("#account-list").innerHTML = totalsHtml + headerHtml +
     (groupHtml || '<p class="empty">No accounts yet.</p>');
@@ -1140,7 +1143,7 @@ function txRow(t, perspectiveId) {
   const shownBase = incoming && counter
     ? toBaseCents(t.counterAmountCents ?? t.amountCents, counter.currency)
     : txBaseCents(t);
-  return `<div class="row">
+  return swipeWrap(`<div class="row swipe-inner">
     <div class="grow">
       <div class="title">${esc(t.category)}${t.note ? " — " + esc(t.note) : ""}</div>
       <div class="meta">${esc(t.date)} · ${esc(shownAccount ? shownAccount.name : "?")} · ${esc(t.kind)}${dest}${esc(orig)}${t.scheduled ? " · scheduled: " + esc(t.scheduled) : ""}</div>
@@ -1149,9 +1152,7 @@ function txRow(t, perspectiveId) {
       ${shownAccount && shownAccount.currency !== state.baseCurrency && shownBase !== null
         ? `<div class="meta">≈ ${fmt(Math.abs(shownBase))}</div>` : ""}
     </div>
-    <button class="small" data-action="edit-tx" data-id="${t.id}" type="button">Edit</button>
-    <button class="small danger" data-action="delete-tx" data-id="${t.id}" type="button">Delete</button>
-  </div>`;
+  </div>`, "edit-tx", "delete-tx", t.id, t.category);
 }
 
 /* Top category bar: parents plus indented subcategories; selecting a
@@ -1602,16 +1603,14 @@ function renderBudgets() {
   $("#budget-list").innerHTML = state.budgets.map((b) => {
     const used = spent[b.category] || 0;
     const pct = b.monthlyLimitCents ? used / b.monthlyLimitCents * 100 : 0;
-    return `<div class="row"><div class="grow">
+    return swipeWrap(`<div class="row swipe-inner"><div class="grow">
         <div class="title">${esc(b.category)}</div>
         <div class="bar-track" style="margin-top:.4rem">
           <div class="bar-fill ${pct > 100 ? "over" : ""}"
                style="width:${Math.min(100, pct).toFixed(1)}%"></div></div>
         <div class="meta">${fmt(used)} of ${fmt(b.monthlyLimitCents)} this month (${pct.toFixed(0)}%)</div>
       </div>
-      <button class="small" data-action="edit-budget" data-id="${b.id}" type="button">Edit</button>
-      <button class="small danger" data-action="delete-budget" data-id="${b.id}" type="button">Delete</button>
-    </div>`;
+    </div>`, "edit-budget", "delete-budget", b.id, b.category + " budget");
   }).join("") || '<p class="empty">No budgets yet. Limits are in base currency, per month.</p>';
 }
 
@@ -1666,16 +1665,14 @@ function renderForecast() {
     <h2>Recurring items</h2>`;
   $("#recurring-list").innerHTML = state.recurring.map((r) => {
     const acc = accountById(r.accountId);
-    return `<div class="row"><div class="grow">
+    return swipeWrap(`<div class="row swipe-inner"><div class="grow">
         <div class="title">${esc(r.name)}</div>
         <div class="meta">${esc(r.kind)} · ${esc(r.frequency)} · next ${esc(r.nextDate)}
           · ${esc(acc ? acc.name : "")} · ${esc(r.category || "")}
           ${r.active === false ? " · paused" : ""}</div></div>
       <div class="amount ${r.kind === "income" ? "pos" : "neg"}">
         ${r.kind === "income" ? "+" : "−"}${fmt(r.amountCents, r.currency)}</div>
-      <button class="small" data-action="edit-recurring" data-id="${r.id}" type="button">Edit</button>
-      <button class="small danger" data-action="delete-recurring" data-id="${r.id}" type="button">Delete</button>
-    </div>`;
+    </div>`, "edit-recurring", "delete-recurring", r.id, r.name);
   }).join("") || '<p class="empty">No recurring items. Add salary, rent, subscriptions…</p>';
 }
 
@@ -1685,11 +1682,10 @@ function renderSettings() {
     `<option ${c === state.baseCurrency ? "selected" : ""}>${c}</option>`).join("");
   $("#rate-list").innerHTML = state.exchangeRates
     .slice().sort((a, b) => a.currency.localeCompare(b.currency))
-    .map((r) => `<div class="row"><div class="grow">
+    .map((r) => swipeWrap(`<div class="row swipe-inner"><div class="grow">
         <div class="title">1 ${esc(r.currency)} = ${r.rate} ${esc(r.baseCurrency)}</div>
         <div class="meta">as of ${esc(r.asOfDate)}</div></div>
-      <button class="small danger" data-action="delete-rate" data-id="${r.id}" type="button">Delete</button>
-    </div>`).join("") || '<p class="empty">No rates yet.</p>';
+    </div>`, "edit-rate", "delete-rate", r.id, r.currency + " rate")).join("") || '<p class="empty">No rates yet.</p>';
   const monthCount = Object.keys(state.months).length;
   $("#storage-info").textContent = mode === "demo"
     ? "Demo mode: data in this browser's localStorage only."
@@ -1969,14 +1965,17 @@ function recurringForm(existing) {
   });
 }
 
-function rateForm() {
+function rateForm(existingRate) {
   openForm("Add / update exchange rate", [
     {name: "currency", label: "Foreign currency", type: "select",
-     value: "USD", options: currencyOptions()},
+     value: existingRate ? existingRate.currency : "USD",
+     options: currencyOptions()},
     {name: "rate", label: "1 unit = ? " + state.baseCurrency, type: "number",
-     step: "any", required: true},
+     step: "any", required: true,
+     value: existingRate ? existingRate.rate : ""},
     {name: "asOfDate", label: "As of date", type: "date",
-     value: todayISO(), required: true}
+     value: existingRate ? existingRate.asOfDate : todayISO(),
+     required: true}
   ], (d) => {
     const rate = parseFloat(d.rate);
     if (!(rate > 0)) throw new Error("Rate must be positive.");
@@ -2493,11 +2492,8 @@ function startDemo() {
   showApp();
 }
 
-document.addEventListener("click", (e) => {
-  const btn = e.target.closest("[data-action]");
-  if (!btn || !state) return;
-  const id = Number(btn.dataset.id);
-  const action = btn.dataset.action;
+function handleItemAction(action, id, btn) {
+  if (!state) return;
   const confirmDelete = (what) => confirm("Delete this " + what + "?");
   if (action === "edit-tx") {
     const txs = loadedTx(txMonth) || [];
@@ -2545,8 +2541,86 @@ document.addEventListener("click", (e) => {
     recurringForm(state.recurring.find((r) => r.id === id));
   } else if (action === "delete-recurring" && confirmDelete("recurring item")) {
     state.recurring = state.recurring.filter((r) => r.id !== id); persist();
+  } else if (action === "edit-rate") {
+    rateForm(state.exchangeRates.find((r) => r.id === id));
   } else if (action === "delete-rate" && confirmDelete("rate")) {
     state.exchangeRates = state.exchangeRates.filter((r) => r.id !== id); persist();
+  }
+}
+
+let suppressSwipeClickUntil = 0;
+document.addEventListener("click", (e) => {
+  if (Date.now() < suppressSwipeClickUntil) return;
+  const btn = e.target.closest("[data-action]");
+  if (!btn || !state) return;
+  handleItemAction(btn.dataset.action, Number(btn.dataset.id), btn);
+});
+
+/* Swipe/drag left to delete. Pointer events cover touch + mouse;
+   touch-action: pan-y keeps vertical scrolling native, and we only
+   engage after clear horizontal movement. */
+const SWIPE_DELETE_PX = 80;
+function swipeShouldDelete(dx, width) {
+  return dx <= -Math.min(SWIPE_DELETE_PX, Math.max(48, width * 0.35));
+}
+let swipeState = null;
+document.addEventListener("pointerdown", (e) => {
+  const wrap = e.target.closest(".swipe-wrap");
+  if (!wrap || !state || (e.pointerType === "mouse" && e.button !== 0)) return;
+  swipeState = {wrap, inner: wrap.querySelector(".swipe-inner"),
+    id: e.pointerId, startX: e.clientX, startY: e.clientY,
+    dx: 0, engaged: false, dead: false};
+});
+document.addEventListener("pointermove", (e) => {
+  const sw = swipeState;
+  if (!sw || e.pointerId !== sw.id || sw.dead) return;
+  const dx = e.clientX - sw.startX, dy = e.clientY - sw.startY;
+  if (!sw.engaged) {
+    if (Math.abs(dy) > 12 && Math.abs(dy) >= Math.abs(dx)) { sw.dead = true; return; }
+    if (dx < -10 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      sw.engaged = true;
+      sw.inner.classList.add("swiping");
+      try { sw.wrap.setPointerCapture(e.pointerId); } catch (_) {}
+    } else return;
+  }
+  sw.dx = Math.max(-160, Math.min(0, dx));
+  sw.inner.style.transform = "translateX(" + sw.dx + "px)";
+  sw.wrap.classList.toggle("swipe-armed",
+    swipeShouldDelete(sw.dx, sw.wrap.offsetWidth));
+});
+function endSwipe(e, cancelled) {
+  const sw = swipeState;
+  if (!sw || e.pointerId !== sw.id) return;
+  swipeState = null;
+  if (!sw.engaged) return;
+  suppressSwipeClickUntil = Date.now() + 400;
+  const shouldDelete = !cancelled &&
+    swipeShouldDelete(sw.dx, sw.wrap.offsetWidth);
+  const snapBack = () => {
+    if (!sw.inner.isConnected) return;
+    sw.inner.classList.remove("swiping");
+    sw.inner.style.transform = "";
+    sw.wrap.classList.remove("swipe-armed");
+  };
+  if (shouldDelete) {
+    // Existing delete flow (confirm + guards) runs synchronously;
+    // if cancelled/guarded, the row snaps back.
+    handleItemAction(sw.wrap.dataset.deleteAction,
+      Number(sw.wrap.dataset.id), sw.wrap);
+  }
+  snapBack();
+}
+document.addEventListener("pointerup", (e) => endSwipe(e, false));
+document.addEventListener("pointercancel", (e) => endSwipe(e, true));
+document.addEventListener("keydown", (e) => {
+  const wrap = e.target.closest && e.target.closest(".swipe-wrap");
+  if (!wrap || !state) return;
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    handleItemAction(wrap.dataset.action, Number(wrap.dataset.id), wrap);
+  } else if (e.key === "Delete" || e.key === "Backspace") {
+    e.preventDefault();
+    handleItemAction(wrap.dataset.deleteAction, Number(wrap.dataset.id), wrap);
   }
 });
 
