@@ -229,4 +229,5 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 #form-fields .form-row { display: flex; gap: .6rem; }
 #form-fields .form-row label { flex: 1 1 0; min-width: 0; }
 #form-fields .form-row label[data-field="currency"] { flex: 0 1 120px; }
+#form-fields .form-row label[data-field="kind"] { flex: 0 1 130px; }
 #form-fields label[hidden] { display: none; }

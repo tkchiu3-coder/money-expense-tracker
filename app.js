@@ -1792,8 +1792,9 @@ function txForm(existing) {
     state.baseCurrency;
   openForm(existing ? "Edit transaction" : "Add transaction", [
     {name: "kind", label: "Type", type: "select", value: t.kind,
-     options: ["expense", "income", "transfer"]},
-    {name: "date", label: "Date", type: "date", value: t.date, required: true},
+     options: ["expense", "income", "transfer"], rowGroup: "type-date"},
+    {name: "date", label: "Date", type: "date", value: t.date, required: true,
+     rowGroup: "type-date"},
     {name: "currency", label: "Currency", type: "select",
      value: enteredCurrency, options: currencyOptions(),
      rowGroup: "currency-amount"},
@@ -1872,6 +1873,12 @@ function txForm(existing) {
     setSharedMonth(targetMonth);
     persist(affected);
   }, (form) => {
+    // Don't autofocus the first field: showModal() focuses it natively,
+    // which highlights Type and pops the keyboard. Park focus on the
+    // dialog itself instead (add + edit share this form).
+    const dialog = $("#form-dialog");
+    dialog.tabIndex = -1;
+    dialog.focus({preventScroll: true});
     const show = (name, visible) => {
       const el = form.querySelector(`[data-field="${name}"]`);
       if (el) el.hidden = !visible;
