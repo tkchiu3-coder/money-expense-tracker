@@ -737,14 +737,29 @@ async function doRepairMonthFilesAccess(monthKeys) {
   }
   setStatus("Checking month file access…");
   const probe = {};
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let probed = 0;
   for (const mk of monthKeys) {
     const entry = state.months[mk];
     if (!entry || !entry.fileId) { probe[mk] = "missing"; continue; }
     if (monthCache.has(mk) && monthCache.get(mk).fileId === entry.fileId) {
       probe[mk] = "ok"; continue;
     }
-    try { await fetchMeta(entry.fileId); probe[mk] = "ok"; }
-    catch (e) { probe[mk] = /Drive API 404/.test(e.message) ? "missing" : "error"; }
+    // Retry transient errors (e.g. Drive rate limits after probing
+    // hundreds of files) with backoff; only a real 404 means repair.
+    probe[mk] = "error";
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try { await fetchMeta(entry.fileId); probe[mk] = "ok"; break; }
+      catch (e) {
+        if (/Drive API 404/.test(e.message)) { probe[mk] = "missing"; break; }
+        if (attempt < 4) await sleep(1000 * 2 ** attempt);
+      }
+    }
+    if (++probed % 50 === 0) {
+      setStatus("Checking month file access… " + probed + "/" +
+        monthKeys.length);
+      await sleep(500);
+    }
   }
   const plan = planMonthRepair(state.months, probe);
   if (!plan.repair.length) {
