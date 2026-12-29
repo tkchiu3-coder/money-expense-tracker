@@ -58,6 +58,16 @@ const parseMoney = (str) => {
 };
 const nextId = (rows) => rows.reduce((m, r) => Math.max(m, r.id || 0), 0) + 1;
 const accountById = (id) => state.accounts.find((a) => a.id === id);
+/* Built-in categories plus every category already used (from month
+   aggregates and budgets), so imported hierarchies stay selectable. */
+function knownCategories() {
+  const set = new Set(CATEGORIES);
+  for (const entry of Object.values(state.months || {}))
+    for (const cat of Object.keys(entry.categoryExpenseBaseCents || {}))
+      set.add(cat);
+  for (const b of state.budgets || []) set.add(b.category);
+  return [...set].sort();
+}
 const setStatus = (msg) => { $("#sync-status").textContent = msg; };
 
 /* monthly-storage:start (pure helpers, unit-tested under node) */
@@ -661,7 +671,7 @@ function txRow(t) {
   return `<div class="row">
     <div class="grow">
       <div class="title">${esc(t.category)}${t.note ? " — " + esc(t.note) : ""}</div>
-      <div class="meta">${esc(t.date)} · ${esc(acc ? acc.name : "?")} · ${esc(t.kind)}${dest}${esc(orig)}</div>
+      <div class="meta">${esc(t.date)} · ${esc(acc ? acc.name : "?")} · ${esc(t.kind)}${dest}${esc(orig)}${t.scheduled ? " · scheduled: " + esc(t.scheduled) : ""}</div>
     </div>
     <div class="amount ${cls}">${sign}${fmt(Math.abs(t.amountCents), acc ? acc.currency : state.baseCurrency)}
       ${acc && acc.currency !== state.baseCurrency
@@ -714,8 +724,17 @@ function renderReports() {
   const income = agg.incomeBaseCents, expense = agg.expenseBaseCents;
   const byCategory = agg.categoryExpenseBaseCents || {};
   const byAccount = agg.accountFlowBaseCents || {};
-  const catRows = Object.entries(byCategory).sort((a, b) => b[1] - a[1]);
-  const maxCat = Math.max(1, ...catRows.map(([, v]) => v));
+  // Hierarchical categories ("Food:Lunch") roll up to the parent, with
+  // subcategory detail listed under it.
+  const parents = {};
+  for (const [cat, v] of Object.entries(byCategory)) {
+    const parent = cat.split(":")[0];
+    const p = parents[parent] || (parents[parent] = {total: 0, subs: []});
+    p.total += v;
+    if (cat !== parent) p.subs.push([cat, v]);
+  }
+  const catRows = Object.entries(parents).sort((a, b) => b[1].total - a[1].total);
+  const maxCat = Math.max(1, ...catRows.map(([, p]) => p.total));
   // Last 6 months summary from index aggregates only (no downloads).
   const months = [];
   const now = new Date();
@@ -733,10 +752,12 @@ function renderReports() {
         <div class="value ${income - expense < 0 ? "neg" : "pos"}">${fmt(income - expense)}</div></div>
     </div>
     <h2>Spending by category (${esc(mk)})</h2>
-    ${catRows.map(([cat, v]) => `<div class="bar-row">
-        <div>${esc(cat)}</div>
-        <div class="bar-track"><div class="bar-fill" style="width:${(v / maxCat * 100).toFixed(1)}%"></div></div>
-        <div style="text-align:right">${fmt(v)}</div></div>`).join("")
+    ${catRows.map(([cat, p]) => `<div class="bar-row">
+        <div>${esc(cat)}${p.subs.length ? `<div class="meta">${p.subs
+          .sort((a, b) => b[1] - a[1])
+          .map(([s, v]) => esc(s) + " " + fmt(v)).join(" · ")}</div>` : ""}</div>
+        <div class="bar-track"><div class="bar-fill" style="width:${(p.total / maxCat * 100).toFixed(1)}%"></div></div>
+        <div style="text-align:right">${fmt(p.total)}</div></div>`).join("")
       || '<p class="empty">No expenses this month.</p>'}
     <h2>By account (${esc(mk)}, base currency)</h2>
     <table><tr><th>Account</th><th>In</th><th>Out</th><th>Net</th></tr>
@@ -889,7 +910,7 @@ function openForm(title, fields, onSubmit) {
         value="${esc(f.value ?? "")}" ${f.step ? `step="${f.step}"` : ""}
         ${f.list ? `list="${f.list}"` : ""} ${f.required ? "required" : ""}></label>`;
   }).join("") +
-    `<datalist id="category-list">${CATEGORIES.map((c) => `<option value="${esc(c)}">`).join("")}</datalist>`;
+    `<datalist id="category-list">${knownCategories().map((c) => `<option value="${esc(c)}">`).join("")}</datalist>`;
   const dialog = $("#form-dialog");
   const form = $("#form");
   form.onsubmit = async (e) => {
@@ -1202,7 +1223,8 @@ const CSV_HEADER_ALIASES = {
   payee: ["payee", "merchant", "商戶", "商户", "收款人", "付款人"],
   type: ["type", "kind", "transactiontype", "類型", "类型", "種類", "种类",
     "收支類型", "收支类型", "交易類型", "交易类型"],
-  currency: ["currency", "貨幣", "货币", "幣種", "币种"]
+  currency: ["currency", "貨幣", "货币", "幣種", "币种"],
+  scheduled: ["scheduled", "schedule", "定期", "排程"]
 };
 
 function normalizeCsvHeader(h) {
@@ -1276,10 +1298,30 @@ function parseCsvDate(cell) {
 function parseCsvKind(cell) {
   const s = String(cell ?? "").trim().toLowerCase();
   if (!s) return null;
+  // Legacy export vocabulary (e.g. Transactions_*.csv): "Transfer Out" is
+  // an expense, "Withdrawal" is income, and a transfer is two rows —
+  // "Transfer" (+amount into Account, Category "[source]") paired with
+  // "Transfer In" (-amount out of Account, Category "[destination]").
+  if (s === "transfer out") return "expense";
+  if (s === "withdrawal") return "income";
+  if (s === "transfer in") return "transfer-leg";
   if (["expense", "exp", "debit", "out", "支出", "消費", "消费", "花費", "花费"].includes(s)) return "expense";
   if (["income", "inc", "credit", "in", "收入", "入賬", "入账", "存入"].includes(s)) return "income";
   if (["transfer", "轉賬", "转帐", "轉帳", "转账", "轉移", "转移", "調撥", "调拨"].includes(s)) return "transfer";
   return "unknown";
+}
+
+/* Account type/currency inference for legacy account names, used only
+   when an import creates the account: "Cash" is cash, names containing
+   Taiwan hold TWD cash, and card-style suffixed names are credit
+   cards. Anything else defaults to a bank account. */
+function inferLegacyAccount(name, baseCurrency) {
+  const n = String(name || "").trim();
+  if (/taiwan/i.test(n)) return {type: "cash", currency: "TWD"};
+  if (/^cash$/i.test(n)) return {type: "cash", currency: baseCurrency};
+  if (/^zv\./i.test(n) || /\.(m|v)$/i.test(n))
+    return {type: "credit", currency: baseCurrency};
+  return {type: "bank", currency: baseCurrency};
 }
 
 function parseCsvCurrency(cell) {
@@ -1312,7 +1354,8 @@ function csvAffectedMonths(rows) {
 function importCsvRows(data, rows, rateLookup, allocateId) {
   if (!rows.length) throw new Error("CSV file is empty.");
   const cols = detectCsvColumns(rows[0]);
-  const summary = {imported: 0, skippedDuplicates: 0, failed: 0, createdAccounts: []};
+  const summary = {imported: 0, skippedDuplicates: 0, skippedZero: 0,
+    skippedTransferLegs: 0, failed: 0, createdAccounts: []};
   const cell = (row, field) =>
     cols[field] === undefined ? "" : String(row[cols[field]] ?? "").trim();
 
@@ -1321,8 +1364,9 @@ function importCsvRows(data, rows, rateLookup, allocateId) {
     let acc = data.accounts.find((a) =>
       a.name.trim().toLowerCase() === clean.toLowerCase());
     if (!acc) {
-      acc = {id: nextId(data.accounts), name: clean, type: "bank",
-        currency: currency || data.baseCurrency, openingBalanceCents: 0,
+      const inferred = inferLegacyAccount(clean, data.baseCurrency);
+      acc = {id: nextId(data.accounts), name: clean, type: inferred.type,
+        currency: currency || inferred.currency, openingBalanceCents: 0,
         balanceCents: 0, creditLimitCents: null, statementDay: null,
         dueDay: null, lastReconciledDate: null};
       data.accounts.push(acc);
@@ -1331,10 +1375,42 @@ function importCsvRows(data, rows, rateLookup, allocateId) {
     return acc;
   };
 
+  // Legacy transfer pairing: index "Transfer In" legs by
+  // date|source|destination so the matching "Transfer" row can recover
+  // the source-side amount (differs from the destination amount when
+  // the two accounts use different currencies).
+  const bracketName = (s) => {
+    const m = String(s || "").trim().match(/^\[(.+)\]$/);
+    return m ? m[1].trim() : null;
+  };
+  const transferLegs = new Map();
+  for (const row of rows.slice(1)) {
+    if (parseCsvKind(cell(row, "type")) !== "transfer-leg") continue;
+    const dest = bracketName(cell(row, "category"));
+    const date = parseCsvDate(cell(row, "date"));
+    const amt = parseCsvAmount(cell(row, "amount"));
+    if (!dest || !date || amt === null) continue;
+    const key = [date, cell(row, "account").toLowerCase(),
+      dest.toLowerCase()].join("|");
+    if (!transferLegs.has(key)) transferLegs.set(key, []);
+    transferLegs.get(key).push(Math.abs(amt));
+  }
+
   const dupKey = (date, accountId, amountCents, category, note) =>
     [date, accountId, amountCents, category, note].join("|");
-  const seen = new Set(data.transactions.map((t) =>
-    dupKey(t.date, t.accountId, t.amountCents, t.category, t.note || "")));
+  // Multiset dedupe: identical rows can be legitimate repeats (two same
+  // lunches), so a row is a duplicate only beyond the count already held.
+  const seen = new Map();
+  for (const t of data.transactions) {
+    const k = dupKey(t.date, t.accountId, t.amountCents, t.category, t.note || "");
+    seen.set(k, (seen.get(k) || 0) + 1);
+  }
+  const rowSeen = new Map();
+  const isDuplicate = (key) => {
+    const n = (rowSeen.get(key) || 0) + 1;
+    rowSeen.set(key, n);
+    return n <= (seen.get(key) || 0);
+  };
 
   for (const row of rows.slice(1)) {
     try {
@@ -1344,6 +1420,7 @@ function importCsvRows(data, rows, rateLookup, allocateId) {
       // Resolve kind + signed amount from whichever columns exist.
       let kind = parseCsvKind(cell(row, "type"));
       if (kind === "unknown") { summary.failed++; continue; }
+      if (kind === "transfer-leg") { summary.skippedTransferLegs++; continue; }
       let signed = null;
       const debit = parseCsvAmount(cell(row, "debit"));
       const credit = parseCsvAmount(cell(row, "credit"));
@@ -1355,13 +1432,56 @@ function importCsvRows(data, rows, rateLookup, allocateId) {
       else if (incCol !== null && incCol !== 0) { signed = Math.abs(incCol); kind = kind || "income"; }
       else {
         signed = parseCsvAmount(cell(row, "amount"));
-        if (signed === null || signed === 0) { summary.failed++; continue; }
+        if (signed === null) { summary.failed++; continue; }
+        if (signed === 0) { summary.skippedZero++; continue; }
         kind = kind || (signed < 0 ? "expense" : "income");
       }
-      if (signed === null || signed === 0) { summary.failed++; continue; }
+      if (signed === null) { summary.failed++; continue; }
+      if (signed === 0) { summary.skippedZero++; continue; }
       const originalAmountCents = Math.abs(signed);
 
       const rowCurrency = parseCsvCurrency(cell(row, "currency"));
+      const note = cell(row, "note").replace(/\\n/g, "\n");
+      const scheduled = cell(row, "scheduled") || null;
+      // Category may be hierarchical ("Food:Lunch"); kept verbatim,
+      // reports roll subcategories up to the part before ":".
+      let category = cell(row, "category") || "Other";
+
+      // Legacy transfer row: Account is the destination (+amount in its
+      // currency), Category "[source]" names the source account. The
+      // paired "Transfer In" leg carries the source-side amount.
+      const legacySource = kind === "transfer" ? bracketName(category) : null;
+      if (legacySource) {
+        const dest = findOrCreateAccount(cell(row, "account"), rowCurrency);
+        const source = findOrCreateAccount(legacySource, null);
+        if (source.id === dest.id) { summary.failed++; continue; }
+        const legKey = [date, legacySource.toLowerCase(),
+          dest.name.toLowerCase()].join("|");
+        const legs = transferLegs.get(legKey) || [];
+        const sourceAmountCents = legs.length ? legs.shift()
+          : (source.currency === dest.currency ? originalAmountCents : null);
+        if (sourceAmountCents === null) { summary.failed++; continue; }
+        category = "Transfer";
+        const key = dupKey(date, source.id, sourceAmountCents, category, note);
+        if (isDuplicate(key)) { summary.skippedDuplicates++; continue; }
+        const rBase = rateLookup(source.currency);
+        data.transactions.push({
+          id: allocateId ? allocateId() : nextId(data.transactions),
+          accountId: source.id, kind,
+          amountCents: sourceAmountCents,
+          originalAmountCents: sourceAmountCents,
+          currency: source.currency, rateToAccount: 1,
+          rateToBase: rBase ?? 1, rateDate: date,
+          baseAmountCents: Math.round(sourceAmountCents * (rBase ?? 1)),
+          baseCurrency: data.baseCurrency,
+          counterAccountId: dest.id,
+          counterAmountCents: originalAmountCents,
+          category, date, note, scheduled
+        });
+        summary.imported++;
+        continue;
+      }
+
       const account = findOrCreateAccount(cell(row, "account"), rowCurrency);
       const entered = rowCurrency || account.currency;
 
@@ -1377,10 +1497,6 @@ function importCsvRows(data, rows, rateLookup, allocateId) {
       const baseAmountCents = rBase !== null
         ? Math.round(originalAmountCents * rBase)
         : Math.round(amountCents * (rateLookup(account.currency) ?? 1));
-
-      const category = cell(row, "category") || "Other";
-      const noteParts = [cell(row, "payee"), cell(row, "note")].filter(Boolean);
-      const note = [...new Set(noteParts)].join(" — ");
 
       let counterAccountId = null, counterAmountCents = null;
       if (kind === "transfer") {
@@ -1401,8 +1517,7 @@ function importCsvRows(data, rows, rateLookup, allocateId) {
       }
 
       const key = dupKey(date, account.id, amountCents, category, note);
-      if (seen.has(key)) { summary.skippedDuplicates++; continue; }
-      seen.add(key);
+      if (isDuplicate(key)) { summary.skippedDuplicates++; continue; }
 
       data.transactions.push({
         id: allocateId ? allocateId() : nextId(data.transactions),
@@ -1410,7 +1525,7 @@ function importCsvRows(data, rows, rateLookup, allocateId) {
         amountCents, originalAmountCents, currency: entered, rateToAccount,
         rateToBase: rBase ?? 1, rateDate: date, baseAmountCents,
         baseCurrency: data.baseCurrency, counterAccountId, counterAmountCents,
-        category, date, note
+        category, date, note, scheduled
       });
       summary.imported++;
     } catch {
@@ -1446,6 +1561,8 @@ async function importCsvText(text) {
     "CSV import finished:",
     "Imported: " + summary.imported,
     "Skipped duplicates: " + summary.skippedDuplicates,
+    "Skipped zero-amount rows: " + summary.skippedZero,
+    "Skipped paired transfer legs: " + summary.skippedTransferLegs,
     "Failed rows: " + summary.failed
   ];
   if (summary.createdAccounts.length) {
@@ -1490,10 +1607,22 @@ async function replaceAllData(raw) {
   persist(changed);
 }
 
+/* Legacy exports may be Big5/GB-encoded rather than UTF-8; decode with
+   fallbacks so Chinese notes survive import. */
+async function readImportText(file) {
+  const buf = await file.arrayBuffer();
+  for (const enc of ["utf-8", "big5", "gb18030"]) {
+    try {
+      return new TextDecoder(enc, {fatal: true}).decode(buf);
+    } catch { /* try next encoding */ }
+  }
+  return new TextDecoder("utf-8").decode(buf);
+}
+
 async function handleImportFile(file) {
   if (!file) return;
   try {
-    const text = await file.text();
+    const text = await readImportText(file);
     const isCsv = /\.csv$/i.test(file.name) ||
       !/^\s*[{[]/.test(text.replace(/^\uFEFF/, ""));
     if (isCsv) { await importCsvText(text); return; }
