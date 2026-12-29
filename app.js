@@ -936,6 +936,52 @@ const loadedTx = (mk) => {
   return cached ? cached.transactions : null;
 };
 
+/* Overview account groups: Bank, Credit, Cash; alphabetical within a
+   group. Names starting with Z are archived: shown under a collapsed
+   "Archived" toggle per group until expanded. */
+const overviewArchivedExpanded = new Set();
+function overviewAccountsHtml() {
+  if (!state.accounts.length) return '<p class="empty">No accounts yet.</p>';
+  const byName = (x, y) => x.name.localeCompare(y.name, undefined,
+    {sensitivity: "base", numeric: true});
+  const isArchived = (a) => /^z/i.test(a.name.trim());
+  const groups = [["bank", "Bank"], ["credit", "Credit"], ["cash", "Cash"]];
+  const anyArchived = state.accounts.some(isArchived);
+  const allExpanded = groups.every(([type]) =>
+    !state.accounts.some((a) => a.type === type && isArchived(a)) ||
+    overviewArchivedExpanded.has(type));
+  let html = `<div class="row overview-accounts-head"><div class="grow">
+    <div class="title">Accounts</div></div>
+    ${anyArchived ? `<button class="small" type="button"
+      data-action="toggle-all-archived">${allExpanded
+        ? "Collapse all" : "Expand all"}</button>` : ""}</div>`;
+  for (const [type, label] of groups) {
+    const inGroup = state.accounts.filter((a) => a.type === type);
+    if (!inGroup.length) continue;
+    const active = inGroup.filter((a) => !isArchived(a)).sort(byName);
+    const archived = inGroup.filter(isArchived).sort(byName);
+    const subtotal = inGroup.reduce((sum, a) => {
+      const base = toBaseCents(a.balanceCents, a.currency);
+      return base === null ? sum : sum + base;
+    }, 0);
+    html += `<div class="row account-group-head">
+      <div class="grow"><span class="day-title">${label}</span>
+      <span class="meta">(${inGroup.length})</span></div>
+      <div class="amount ${subtotal < 0 ? "neg" : ""}">${fmt(subtotal)}</div>
+      </div>`;
+    html += active.map(accountRow).join("");
+    if (archived.length) {
+      const expanded = overviewArchivedExpanded.has(type);
+      html += `<button class="archived-toggle" type="button"
+        data-action="toggle-archived" data-type="${type}"
+        aria-expanded="${expanded}">${expanded ? "▾" : "▸"}
+        Archived (${archived.length})</button>`;
+      if (expanded) html += archived.map(accountRow).join("");
+    }
+  }
+  return html;
+}
+
 function renderOverview() {
   let assets = 0, owed = 0, net = 0;
   for (const a of state.accounts) {
@@ -964,8 +1010,7 @@ function renderOverview() {
         <div class="value">${fmt(income - expense)}</div>
         <div class="sub">in ${fmt(income)} · out ${fmt(expense)}</div></div>
     </div>
-    <h2>Accounts</h2>
-    ${state.accounts.map(accountRow).join("") || '<p class="empty">No accounts yet.</p>'}`;
+    ${overviewAccountsHtml()}`;
 }
 
 function accountRow(a) {
@@ -2328,6 +2373,19 @@ document.addEventListener("click", (e) => {
       cached.transactions = cached.transactions.filter((t) => t.id !== id);
       persist([txMonth]);
     }
+  } else if (action === "toggle-archived") {
+    const type = btn.dataset.type;
+    if (overviewArchivedExpanded.has(type)) {
+      overviewArchivedExpanded.delete(type);
+    } else overviewArchivedExpanded.add(type);
+    renderOverview();
+  } else if (action === "toggle-all-archived") {
+    const types = ["bank", "credit", "cash"].filter((type) =>
+      state.accounts.some((a) => a.type === type && /^z/i.test(a.name.trim())));
+    const allExpanded = types.every((t) => overviewArchivedExpanded.has(t));
+    overviewArchivedExpanded.clear();
+    if (!allExpanded) types.forEach((t) => overviewArchivedExpanded.add(t));
+    renderOverview();
   } else if (action === "repair-months") {
     repairMonthFilesAccess().catch((err) =>
       setStatus("Repair failed: " + err.message));
