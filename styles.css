@@ -110,6 +110,18 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 @media (max-width: 560px) {
   .bar-row { grid-template-columns: 90px 1fr 90px; }
   .card .value { font-size: 1.25rem; }
+  /* Rows stack: full-width wording first, amount + buttons below,
+     so titles/meta are never truncated on a phone. */
+  .row { flex-wrap: wrap; }
+  .row .grow { flex: 1 1 100%; }
+  .row .title { white-space: normal; overflow: visible;
+    text-overflow: clip; overflow-wrap: anywhere; }
+  .row .meta { overflow-wrap: anywhere; }
+  .row .amount { margin-right: auto; text-align: left; }
+  .day-group-header .day-totals { white-space: normal; }
+  .account-grid-row .title { white-space: normal; overflow: visible;
+    text-overflow: clip; overflow-wrap: anywhere; }
+  th, td { padding: .45rem .45rem; font-size: .9rem; }
 }
 
 .account-totals {
@@ -144,7 +156,7 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 .account-group-head .day-title { font-weight: 700; }
 .account-actions { display: flex; gap: .35rem; }
 @media (max-width: 700px) {
-  .account-grid-row { grid-template-columns: minmax(0, 1fr) 105px 105px; }
+  .account-grid-row { grid-template-columns: minmax(0, 1fr) 95px 95px; }
   .account-actions { grid-column: 1 / -1; justify-content: flex-end; }
   .account-grid-head > div:last-child,
   .account-grand-total > div:last-child,
