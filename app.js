@@ -22,7 +22,7 @@ const SS_TOKEN = "met-access-token";
    empty Drive file; existing records are brought in via Settings > Import
    JSON (or inserted into the Drive file afterwards), never via the repo. */
 const EMPTY_DATA = {baseCurrency: "HKD", accounts: [], transactions: [],
-  exchangeRates: [], budgets: [], recurring: []};
+  exchangeRates: [], budgets: [], recurring: [], categories: []};
 
 let state = null;          // the index object (schemaVersion 2, see below)
 let monthCache = new Map(); // "YYYY-MM" -> {transactions, fileId, meta}
@@ -58,15 +58,47 @@ const parseMoney = (str) => {
 };
 const nextId = (rows) => rows.reduce((m, r) => Math.max(m, r.id || 0), 0) + 1;
 const accountById = (id) => state.accounts.find((a) => a.id === id);
-/* Built-in categories plus every category already used (from month
-   aggregates and budgets), so imported hierarchies stay selectable. */
+/* categories:start (pure helpers, unit-tested under node) */
+/* Merge category lists: trim, dedupe, add hierarchical parents
+   ("Food" for "Food:Lunch"), sort with parents before children. */
+function mergeCategories(...lists) {
+  const set = new Set();
+  for (const list of lists) {
+    for (const raw of list || []) {
+      const cat = String(raw ?? "").trim();
+      if (!cat) continue;
+      const parts = cat.split(":").map((x) => x.trim()).filter(Boolean);
+      for (let i = 1; i <= parts.length; i++)
+        set.add(parts.slice(0, i).join(":"));
+    }
+  }
+  return [...set].sort((a, b) => {
+    if (b.startsWith(a + ":")) return -1;
+    if (a.startsWith(b + ":")) return 1;
+    return a.localeCompare(b);
+  });
+}
+/* categories:end */
+
+/* Built-in categories plus the index's saved category list (which
+   includes income-only categories that never appear in expense
+   aggregates) plus every category already used (from month aggregates
+   and budgets), so imported hierarchies stay selectable. */
 function knownCategories() {
-  const set = new Set(CATEGORIES);
+  const derived = [];
   for (const entry of Object.values(state.months || {}))
-    for (const cat of Object.keys(entry.categoryExpenseBaseCents || {}))
-      set.add(cat);
-  for (const b of state.budgets || []) set.add(b.category);
-  return [...set].sort();
+    derived.push(...Object.keys(entry.categoryExpenseBaseCents || {}));
+  for (const b of state.budgets || []) derived.push(b.category);
+  return mergeCategories(CATEGORIES, state.categories, derived);
+}
+
+/* Remember a category in the index so it stays in the filter/datalist
+   even if it is income-only or its transactions are later removed.
+   persist() saves the index, so callers just persist as usual. */
+function rememberCategory(cat) {
+  const clean = String(cat ?? "").trim();
+  if (!clean) return;
+  state.categories = mergeCategories(state.categories, [clean]);
 }
 const setStatus = (msg) => { $("#sync-status").textContent = msg; };
 
@@ -157,6 +189,8 @@ function splitCombinedData(raw, rateLookup) {
     exchangeRates: src.exchangeRates || [],
     budgets: src.budgets || [],
     recurring: src.recurring || [],
+    categories: mergeCategories(src.categories,
+      (src.transactions || []).map((t) => t.category)),
     nextTransactionId: src.nextTransactionId ||
       (src.transactions || []).reduce((m, t) => Math.max(m, t.id || 0), 0) + 1,
     months: {}
@@ -239,6 +273,7 @@ function normalizeIndex(raw) {
   s.exchangeRates = s.exchangeRates || [];
   s.budgets = s.budgets || [];
   s.recurring = s.recurring || [];
+  s.categories = mergeCategories(s.categories);
   s.months = s.months || {};
   s.nextTransactionId = s.nextTransactionId || 1;
   delete s.transactions;
@@ -315,6 +350,7 @@ function combinedData() {
   return {baseCurrency: state.baseCurrency, accounts: state.accounts,
     transactions, exchangeRates: state.exchangeRates,
     budgets: state.budgets, recurring: state.recurring,
+    categories: state.categories || [],
     nextTransactionId: state.nextTransactionId};
 }
 function saveDemo() {
@@ -1364,6 +1400,7 @@ function txForm(existing) {
       monthsTx[mk] = monthCache.get(mk).transactions;
     }
     const affected = moveTransaction(monthsTx, record);
+    rememberCategory(record.category);
     if (!existing) state.nextTransactionId++;
     txMonth = targetMonth;
     persist(affected);
@@ -1904,6 +1941,7 @@ async function importCsvText(text) {
   };
   const summary = importCsvRows(working, rows, rateToBase,
     () => state.nextTransactionId++);
+  for (const t of working.transactions) rememberCategory(t.category);
   const byMonth = groupTransactionsByMonth(working.transactions);
   const changed = [];
   for (const mk of affected) {
