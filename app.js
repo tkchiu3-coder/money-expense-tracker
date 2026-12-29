@@ -12,6 +12,8 @@ const CONFIG = window.APP_CONFIG || {};
 const DEMO = !CONFIG.GOOGLE_CLIENT_ID;
 const LS_DATA = "met-demo-data";
 const LS_FILE_ID = "met-drive-file-id";
+const LS_SIGNED_IN = "met-signed-in";
+const SS_TOKEN = "met-access-token";
 /* No personal records ship with this public app. First sign-in creates an
    empty Drive file; existing records are brought in via Settings > Import
    JSON (or inserted into the Drive file afterwards), never via the repo. */
@@ -135,6 +137,12 @@ function getToken(interactive) {
       if (resp && resp.access_token) {
         accessToken = resp.access_token;
         tokenExpiry = Date.now() + (resp.expires_in || 3600) * 1000;
+        // Survive a page refresh within the tab session (token ~1h).
+        try {
+          sessionStorage.setItem(SS_TOKEN,
+            JSON.stringify({token: accessToken, expiry: tokenExpiry}));
+          localStorage.setItem(LS_SIGNED_IN, "1");
+        } catch (e) { /* storage unavailable; in-memory only */ }
         resolve(accessToken);
       } else reject(new Error((resp && resp.error) || "Sign-in failed"));
     };
@@ -148,6 +156,39 @@ function getToken(interactive) {
   return request("").catch(() => request("consent"));
 }
 
+/* Restore a still-valid token saved before a refresh. */
+function restoreToken() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(SS_TOKEN) || "null");
+    if (saved && saved.token && Date.now() < saved.expiry - 60000) {
+      accessToken = saved.token;
+      tokenExpiry = saved.expiry;
+      return true;
+    }
+  } catch (e) { /* ignore */ }
+  return false;
+}
+
+/* Silent re-auth without any popup UI; rejects if interaction is needed. */
+function silentToken() {
+  return new Promise((resolve, reject) => {
+    tokenClient.callback = (resp) => {
+      if (resp && resp.access_token) {
+        accessToken = resp.access_token;
+        tokenExpiry = Date.now() + (resp.expires_in || 3600) * 1000;
+        try {
+          sessionStorage.setItem(SS_TOKEN,
+            JSON.stringify({token: accessToken, expiry: tokenExpiry}));
+        } catch (e) { /* ignore */ }
+        resolve(accessToken);
+      } else reject(new Error((resp && resp.error) || "Silent sign-in failed"));
+    };
+    tokenClient.error_callback = (err) =>
+      reject(new Error((err && err.type) || "Silent sign-in failed"));
+    tokenClient.requestAccessToken({prompt: "none"});
+  });
+}
+
 async function driveFetch(url, options = {}, retry = true) {
   const token = await getToken(false);
   const resp = await fetch(url, {
@@ -156,6 +197,7 @@ async function driveFetch(url, options = {}, retry = true) {
   });
   if (resp.status === 401 && retry) {
     accessToken = null; tokenExpiry = 0;
+    try { sessionStorage.removeItem(SS_TOKEN); } catch (e) { /* ignore */ }
     await getToken(true);           // silent failed already; go interactive
     return driveFetch(url, options, false);
   }
@@ -1241,6 +1283,18 @@ $("#conflict-dismiss").onclick = hideConflict;
   if (DEMO) { startDemo(); return; }
   $("#signin-screen").hidden = false;
   setStatus("Not signed in");
+  // Auto-restore after a refresh: saved token first, then silent re-auth.
+  if (restoreToken() || localStorage.getItem(LS_SIGNED_IN)) {
+    try {
+      setStatus("Restoring sign-in…");
+      if (!accessToken) { await initTokenClient(); await silentToken(); }
+      mode = "drive";
+      await loadFromDrive();
+      return;
+    } catch (err) {
+      setStatus("Not signed in");
+    }
+  }
   $("#demo-btn").onclick = startDemo;
   $("#signin-btn").onclick = async () => {
     $("#signin-error").textContent = "";
