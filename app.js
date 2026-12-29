@@ -30,6 +30,7 @@ let monthLoading = new Map(); // "YYYY-MM" -> Promise (dedupe loads)
 let txMonth = null;        // month shown in the Transactions tab
 let accountMonth = null;   // month shown in the Accounts tab
 let cfFrom = null, cfTo = null, cfAccountId = ""; // Cash Flow tab state
+let cfRangeTouched = false; // user picked a range/preset manually
 let dirtyMonths = new Set(); // months with unsaved changes
 let indexDirty = false;
 let mode = DEMO ? "demo" : "drive";
@@ -1353,7 +1354,10 @@ function renderReports() {
    SVG, data from index aggregates only. */
 function renderCashFlow() {
   const currentMk = monthKey(todayISO());
-  if (!cfFrom || !cfTo) {
+  // Until the user picks a range, always follow the default
+  // (oldest month to now) so a range computed before data loaded
+  // cannot stick and leave a one-month flat chart.
+  if (!cfRangeTouched || !cfFrom || !cfTo) {
     const d = cashFlowDefaultRange(state.months, currentMk);
     cfFrom = d.fromMk; cfTo = d.toMk;
   }
@@ -1558,8 +1562,13 @@ function renderSettings() {
 
 function renderAll() {
   if (!state) return;
-  renderOverview(); renderTransactions(); renderAccounts();
-  renderReports(); renderCashFlow(); renderBudgets(); renderForecast(); renderSettings();
+  // Isolate each tab: one tab throwing must not leave later tabs blank.
+  for (const render of [renderOverview, renderTransactions, renderAccounts,
+      renderReports, renderCashFlow, renderBudgets, renderForecast,
+      renderSettings]) {
+    try { render(); }
+    catch (e) { console.error(render.name, e); }
+  }
 }
 
 /* ---------------- forms ---------------- */
@@ -2399,6 +2408,15 @@ $("#tabs").addEventListener("click", (e) => {
   // The category filter only applies to Transactions; hide the bar on
   // other tabs. Hiding keeps the selected value for when you return.
   $("#category-bar").hidden = btn.dataset.tab !== "transactions";
+  // Fresh render on entry so the tab reflects the latest loaded data.
+  if (state) {
+    const renders = {overview: renderOverview, transactions: renderTransactions,
+      accounts: renderAccounts, reports: renderReports,
+      cashflow: renderCashFlow, budgets: renderBudgets,
+      forecast: renderForecast, settings: renderSettings};
+    try { renders[btn.dataset.tab]?.(); }
+    catch (e) { console.error(btn.dataset.tab, e); }
+  }
 });
 $("#add-tx-btn").onclick = () => txForm(null);
 $("#add-account-btn").onclick = () => accountForm(null);
@@ -2456,11 +2474,11 @@ $("#report-month").onchange = renderReports;
 $("#cf-account").onchange = (e) => { cfAccountId = e.target.value; renderCashFlow(); };
 $("#cf-from").onchange = (e) => {
   if (!isMonthKey(e.target.value)) return;
-  cfFrom = e.target.value; renderCashFlow();
+  cfFrom = e.target.value; cfRangeTouched = true; renderCashFlow();
 };
 $("#cf-to").onchange = (e) => {
   if (!isMonthKey(e.target.value)) return;
-  cfTo = e.target.value; renderCashFlow();
+  cfTo = e.target.value; cfRangeTouched = true; renderCashFlow();
 };
 document.querySelectorAll("[data-cf-preset]").forEach((btn) => {
   btn.onclick = () => {
@@ -2473,6 +2491,7 @@ document.querySelectorAll("[data-cf-preset]").forEach((btn) => {
       cfTo = currentMk;
       cfFrom = shiftMonthKey(currentMk, -(Number(preset) - 1));
     }
+    cfRangeTouched = true;
     renderCashFlow();
   };
 });
