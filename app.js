@@ -192,9 +192,13 @@ function silentToken() {
 /* Full-page redirect sign-in for webviews that block popups
    (e.g. inside the Muse app: popup_failed_to_open). */
 function startRedirectAuth() {
+  // Normalize to the registered redirect URI: directory form with a
+  // trailing slash, never .../index.html (Google exact-matches this).
+  let path = location.pathname.replace(/index\.html$/, "");
+  if (!path.endsWith("/")) path += "/";
   const params = new URLSearchParams({
     client_id: CONFIG.GOOGLE_CLIENT_ID,
-    redirect_uri: location.origin + location.pathname,
+    redirect_uri: location.origin + path,
     response_type: "token",
     scope: "https://www.googleapis.com/auth/drive.file",
     include_granted_scopes: "true",
