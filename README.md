@@ -17,7 +17,9 @@ file per month to minimize data loading (schemaVersion 2, "monthly"):
 - `money-expense-tracker-YYYY-MM.json` — one per month:
   `{schemaVersion: 2, month: "YYYY-MM", transactions: [...]}`.
   A month file is created lazily on the first transaction saved in
-  that month.
+  that month. On load the app also pre-creates app-owned files for the
+  current and next month (best-effort) so Muse can insert into those
+  without any grant/repair step.
 
 Startup downloads only the index + the current month. The Transactions
 tab has a month picker and loads that month on demand (cached in
@@ -111,31 +113,61 @@ negative when money is owed (derived: opening balance + sum of
 ## Note on `drive.file` and Muse inserts
 
 Because `drive.file` is per-file, the web app cannot see a JSON that
-Muse created through its own Drive connection. So the index file must
-be created by the web app on first sign-in (empty, then Import
-JSON/CSV), after which Muse updates the same files by ID through its
-Drive connection. Month files Muse creates for a brand-new month are
-fine as long as Muse also records their `fileId` in the index — the
-app opens month files by the ID in the index, never by name search
-(except during one-time migration).
+Muse created through its own Drive connection — opening it by ID
+returns **404**, even if the ID is recorded in the index. (An earlier
+version of this README wrongly said recording the `fileId` was enough;
+it is not.) Editing a file the **app created** is fine: access is
+preserved. So:
+
+- The index file must be created by the web app on first sign-in
+  (empty, then Import JSON/CSV); Muse updates it by ID afterwards.
+- Muse must only write transactions into month files that are listed
+  in the index **and were created/repaired by the app** (the app
+  pre-creates current + next month on load for exactly this).
+- For a month not in the index (e.g. bulk-importing old years), Muse
+  must not expect the app to read connector-created files. Options:
+  (a) import via the app's own CSV/JSON import, which creates
+  app-owned files; (b) create the files + index aggregates, then the
+  user runs **Settings > Grant access to month files** (Google Picker,
+  one-time multi-select) **or** **Settings > Repair month file
+  access** and then tells Muse "refill".
+- **Repair** (guaranteed, no Picker): the app probes every month in
+  the index; for each 404 month it creates a new app-owned
+  `money-expense-tracker-YYYY-MM.json` containing
+  `{schemaVersion: 2, month, transactions: [], needsRefill: true}`,
+  repoints `months[mk].fileId` at it, sets `needsRefill: true` on the
+  index entry, and keeps all aggregates/counts unchanged. Muse then
+  refills: write the month's transactions into that file (removing
+  `needsRefill` from the file), clear `needsRefill` on the index
+  entry, and confirm aggregates still match the refilled records.
+  The old inaccessible files are left in Drive untouched (the app
+  cannot see/delete them); the user may delete the duplicates by hand
+  once refill is confirmed.
+- Picker grant remains an optional alternative that preserves the
+  original files; if Picker is blocked (e.g. in a webview), use
+  Repair.
 
 ### How Muse (or another client) inserts a transaction
 
 1. Read the index `money-expense-tracker-data.json`. Note
    `nextTransactionId`, the accounts, and the target month's entry.
-2. Load that month's file (`months["YYYY-MM"].fileId`), or create
-   `money-expense-tracker-YYYY-MM.json` with
-   `{schemaVersion: 2, month: "YYYY-MM", transactions: []}` if the
-   month has no entry yet.
-3. Append the transaction with `id` = `nextTransactionId`, and
-   increment `nextTransactionId` in the index. Amounts in cents;
-   `kind` is `expense` / `income` / `transfer` / `adjustment`
-   (adjustment amount is signed); set `baseAmountCents` /
-   `baseCurrency` like existing records.
+2. The target month must already have an app-created/repaired file in
+   the index (current/next month are pre-created on app load). If it
+   does not, ask the user to open the app first (current/next month),
+   import via the app, or run Repair + refill for older months —
+   do **not** create a month file through the Drive connection and
+   expect the app to read it.
+3. Load that month's file (`months["YYYY-MM"].fileId`), append the
+   transaction with `id` = `nextTransactionId`, and increment
+   `nextTransactionId` in the index. Amounts in cents; `kind` is
+   `expense` / `income` / `transfer` / `adjustment` (adjustment
+   amount is signed); set `baseAmountCents` / `baseCurrency` like
+   existing records.
 4. Refresh that month's aggregates in the index from the month's full
    transaction list (`count`, `incomeBaseCents`, `expenseBaseCents`,
    `categoryExpenseBaseCents`, `accountDeltas`, `accountTxCounts`,
-   `accountFlowBaseCents`, plus `fileId`/`fileName` for a new month).
+   `accountFlowBaseCents`). Preserve `fileId`/`fileName`; clear
+   `needsRefill` only when the file again holds the full records.
 5. Save the month file first, then the index. If the app is open, its
    next save will detect the changed `version`/`modifiedTime` and ask
    the user to reload instead of overwriting your insert.

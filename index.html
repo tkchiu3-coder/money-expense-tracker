@@ -127,14 +127,20 @@
       <button id="reload-btn" type="button">Reload from Drive</button>
       <button id="save-btn" type="button">Save now</button>
       <button id="grant-btn" type="button">Grant access to month files</button>
+      <button id="repair-btn" type="button">Repair month file access</button>
     </div>
     <p class="hint">Import JSON replaces all data. Import CSV appends
       transactions (English/Chinese headers auto-detected, missing accounts
       created, exact duplicates skipped).</p>
     <p class="hint">Month files created outside this app (e.g. inserted by
-      Muse) are invisible to it under Google's per-file permission until
-      you grant access: tap "Grant access to month files" and select all
-      money-expense-tracker-YYYY-MM.json files once.</p>
+      Muse) are invisible to it under Google's per-file permission.
+      Two fixes: "Grant access to month files" (Google Picker, select all
+      money-expense-tracker-YYYY-MM.json files once), or — guaranteed,
+      no Picker — "Repair month file access": the app creates new
+      app-owned month files for any it cannot access, keeps all
+      balances/totals/counts in the index unchanged, and Muse then
+      refills the transactions into the new files when you tell it
+      "refill".</p>
     <p class="hint" id="storage-info"></p>
   </section>
 </main>

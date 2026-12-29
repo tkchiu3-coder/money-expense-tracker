@@ -207,6 +207,27 @@ function moveTransaction(monthsTx, record) {
   affected.add(mk);
   return [...affected];
 }
+/* Repair planning: probeResults maps month -> "ok" | "missing" (404) |
+   "error" (anything else). Only 404 months are repaired; other errors
+   are left alone so a transient failure never replaces a good file. */
+function planMonthRepair(months, probeResults) {
+  const repair = [], ok = [], unknown = [];
+  for (const mk of Object.keys(months || {}).sort()) {
+    const r = probeResults ? probeResults[mk] : undefined;
+    if (r === "missing") repair.push(mk);
+    else if (r === "ok") ok.push(mk);
+    else unknown.push(mk);
+  }
+  return {repair, ok, unknown};
+}
+const nextMonthKey = (mk) => {
+  const [y, m] = String(mk).split("-").map(Number);
+  const d = new Date(Date.UTC(y, m, 1)); // m is 1-based, so this is next month
+  return d.getUTCFullYear() + "-" + String(d.getUTCMonth() + 1).padStart(2, "0");
+};
+const emptyMonthAggregates = () => ({count: 0, incomeBaseCents: 0,
+  expenseBaseCents: 0, categoryExpenseBaseCents: {}, accountDeltas: {},
+  accountTxCounts: {}, accountFlowBaseCents: {}});
 /* monthly-storage:end */
 
 function normalizeIndex(raw) {
@@ -235,12 +256,26 @@ function recomputeBalances(s) {
 function refreshMonthAggregates(mk) {
   const cached = monthCache.get(mk);
   const prev = state.months[mk] || {};
-  state.months[mk] = {
-    fileId: cached ? cached.fileId : (prev.fileId ?? null),
-    fileName: monthFileName(mk),
-    ...computeMonthAggregates(cached ? cached.transactions : [],
-      state.accounts, state.baseCurrency, rateToBase)
-  };
+  const txs = cached ? cached.transactions : [];
+  // A repaired month awaiting refill holds an empty app-owned file while
+  // the index aggregates still describe the real records. Never recompute
+  // aggregates from that empty file (that would wipe balances/reports);
+  // only clear the flag once the file again holds at least count records.
+  const awaitingRefill = !!(prev.needsRefill || (cached && cached.needsRefill)) &&
+    txs.length < (prev.count || 0);
+  if (awaitingRefill) {
+    state.months[mk] = {...prev,
+      fileId: cached ? cached.fileId : (prev.fileId ?? null),
+      fileName: monthFileName(mk), needsRefill: true};
+  } else {
+    state.months[mk] = {
+      fileId: cached ? cached.fileId : (prev.fileId ?? null),
+      fileName: monthFileName(mk),
+      ...computeMonthAggregates(txs,
+        state.accounts, state.baseCurrency, rateToBase)
+    };
+    if (cached) cached.needsRefill = false;
+  }
   recomputeBalances(state);
 }
 
@@ -432,7 +467,8 @@ function loadMonth(mk) {
     const [raw, meta] = await Promise.all([
       downloadJsonFile(entry.fileId), fetchMeta(entry.fileId)]);
     const cached = {transactions: (raw && raw.transactions) || [],
-      fileId: entry.fileId, meta};
+      fileId: entry.fileId, meta,
+      needsRefill: !!(raw && raw.needsRefill) || !!entry.needsRefill};
     monthCache.set(mk, cached);
     setStatus("Loaded " + mk + " " + new Date().toLocaleTimeString());
     return cached;
@@ -460,33 +496,183 @@ function loadPickerApi() {
   return pickerLoaded;
 }
 async function grantMonthFilesAccess() {
-  if (!CONFIG.GOOGLE_API_KEY) {
-    alert("Picker is not configured yet (missing API key).");
+  try {
+    if (!CONFIG.GOOGLE_API_KEY) {
+      alert("Picker is not configured yet (missing API key). " +
+        "Use Settings > Repair month file access instead.");
+      return;
+    }
+    if (!accessToken) { startRedirectAuth(); return; }
+    await loadPickerApi();
+    const view = new google.picker.DocsView(google.picker.ViewId.DOCS)
+      .setMimeTypes("application/json")
+      .setQuery("money-expense-tracker-")
+      .setIncludeFolders(false);
+    const picker = new google.picker.PickerBuilder()
+      .setAppId(CONFIG.GOOGLE_PROJECT_NUMBER)
+      .setOAuthToken(accessToken)
+      .setDeveloperKey(CONFIG.GOOGLE_API_KEY)
+      .addView(view)
+      .enableFeature(google.picker.Feature.MULTISELECT_ENABLED)
+      .setTitle("Select all money-expense-tracker month files")
+      .setCallback(async (data) => {
+        if (data.action === google.picker.Action.PICKED) {
+          const n = (data.docs || []).length;
+          monthCache.clear();
+          monthLoading.clear();
+          setStatus("Access granted to " + n + " file(s); reloading…");
+          try {
+            if (txMonth) await loadMonth(txMonth);
+            const reportMonth = $("#report-month") && $("#report-month").value;
+            if (reportMonth && reportMonth !== txMonth) await loadMonth(reportMonth);
+            setStatus("Access granted to " + n + " file(s) " +
+              new Date().toLocaleTimeString());
+          } catch (e) {
+            setStatus("Granted " + n + " file(s), but reload failed: " +
+              e.message + " — try Settings > Repair month file access.");
+          }
+          renderAll();
+        }
+      })
+      .build();
+    picker.setVisible(true);
+  } catch (e) {
+    alert("Could not open Google Picker (" + e.message + "). " +
+      "Use Settings > Repair month file access instead — it does not " +
+      "need the Picker.");
+    setStatus("Picker failed: " + e.message);
+  }
+}
+
+/* Repair month file access (guaranteed fallback, no Picker): month files
+   created outside this app return 404 under drive.file. For each such
+   month, create a NEW app-owned file (same name, empty, needsRefill
+   marker), point the index at it, and keep every aggregate/count
+   unchanged. Muse then refills the transactions into the new files
+   (editing app-created files preserves app access). Accessible months
+   are untouched. Serialized with saves via saveChain (declared below;
+   repair only runs from user clicks, after declarations are evaluated). */
+async function repairMonthFilesAccess() {
+  if (mode === "demo") { alert("Demo mode has no Drive files to repair."); return; }
+  if (!state || !driveFileId) { alert("Sign in first."); return; }
+  const monthKeys = Object.keys(state.months || {}).sort();
+  if (!monthKeys.length) { alert("No month files in the index yet."); return; }
+  if (!confirm(
+      "Repair month file access?\n\n" +
+      "The app will check every month file in the index. For any it " +
+      "cannot access (created outside the app), it creates a new empty " +
+      "app-owned file and points the index at it. Your balances, " +
+      "totals and counts in the index are kept unchanged; afterwards " +
+      "tell Muse \"refill\" and Muse will write the transactions " +
+      "into the new files. Accessible months are not touched.")) return;
+  const run = saveChain.then(() => doRepairMonthFilesAccess(monthKeys));
+  saveChain = run.catch(() => {});
+  return run;
+}
+async function doRepairMonthFilesAccess(monthKeys) {
+  // Flush pending edits first so the index we rewrite is current.
+  if (dirtyMonths.size || indexDirty) {
+    clearTimeout(pendingSave);
+    if (!(await doSaveToDrive())) {
+      alert("Repair stopped: unsaved changes conflict with Drive. " +
+        "Reload first, then repair.");
+      return;
+    }
+  }
+  setStatus("Checking month file access…");
+  const probe = {};
+  for (const mk of monthKeys) {
+    const entry = state.months[mk];
+    if (!entry || !entry.fileId) { probe[mk] = "missing"; continue; }
+    if (monthCache.has(mk) && monthCache.get(mk).fileId === entry.fileId) {
+      probe[mk] = "ok"; continue;
+    }
+    try { await fetchMeta(entry.fileId); probe[mk] = "ok"; }
+    catch (e) { probe[mk] = /Drive API 404/.test(e.message) ? "missing" : "error"; }
+  }
+  const plan = planMonthRepair(state.months, probe);
+  if (!plan.repair.length) {
+    const msg = plan.unknown.length
+      ? "No inaccessible (404) month files found, but " +
+        plan.unknown.join(", ") + " could not be checked (other error). " +
+        "Nothing was changed."
+      : "All " + plan.ok.length + " month file(s) are already accessible. " +
+        "Nothing to repair.";
+    setStatus(msg); alert(msg); return;
+  }
+  // Conflict check on the index before creating anything.
+  const meta = await fetchMeta(driveFileId);
+  if (metaChanged(meta, driveMeta)) {
+    showConflict(meta);
+    alert("Repair stopped: the index changed elsewhere. Reload, then repair.");
     return;
   }
-  if (!accessToken) { startRedirectAuth(); return; }
-  await loadPickerApi();
-  const view = new google.picker.DocsView(google.picker.ViewId.DOCS)
-    .setMimeTypes("application/json")
-    .setQuery("money-expense-tracker-")
-    .setIncludeFolders(false);
-  const picker = new google.picker.PickerBuilder()
-    .setAppId(CONFIG.GOOGLE_PROJECT_NUMBER)
-    .setOAuthToken(accessToken)
-    .setDeveloperKey(CONFIG.GOOGLE_API_KEY)
-    .addView(view)
-    .enableFeature(google.picker.Feature.MULTISELECT_ENABLED)
-    .setTitle("Select all money-expense-tracker month files")
-    .setCallback((data) => {
-      if (data.action === google.picker.Action.PICKED) {
-        const n = (data.docs || []).length;
-        setStatus("Access granted to " + n + " file(s); reloading…");
-        monthCache.clear();
-        renderAll();
+  const repaired = [];
+  for (const mk of plan.repair) {
+    const created = await createDriveFile(monthFileName(mk),
+      {schemaVersion: 2, month: mk, transactions: [], needsRefill: true});
+    const entry = state.months[mk] || {fileName: monthFileName(mk),
+      ...emptyMonthAggregates()};
+    // Keep aggregates/counts exactly as they are; only repoint the file.
+    state.months[mk] = {...entry, fileId: created.id,
+      fileName: monthFileName(mk), needsRefill: true};
+    monthCache.set(mk, {transactions: [], fileId: created.id,
+      meta: created, needsRefill: true});
+    monthLoading.delete(mk);
+    repaired.push(mk);
+  }
+  recomputeBalances(state);
+  driveMeta = await updateDriveFile(driveFileId, state);
+  indexDirty = false;
+  hideConflict();
+  renderAll();
+  const msg = "Repaired " + repaired.length + " month file(s): " +
+    repaired.join(", ") + ". Balances/totals are unchanged. " +
+    "Now tell Muse \"refill\" so Muse writes the transactions " +
+    "into these new app-owned files." +
+    (plan.unknown.length
+      ? " Could not check: " + plan.unknown.join(", ") + "." : "");
+  setStatus("Repaired month files: " + repaired.join(", "));
+  alert(msg);
+}
+
+/* Best-effort on load: make sure app-owned month files exist for the
+   current and next month (zero aggregates if new), so Muse can insert
+   into them later without Picker/repair. Never blocks or breaks load. */
+function ensureCurrentAndNextMonthFiles() {
+  if (mode !== "drive" || !state || !driveFileId) return;
+  const run = saveChain.then(async () => {
+    const wanted = [monthKeyOf(todayISO())];
+    wanted.push(nextMonthKey(wanted[0]));
+    const missing = wanted.filter((mk) => {
+      const entry = state.months[mk];
+      return !entry || !entry.fileId;
+    });
+    if (!missing.length) return;
+    const meta = await fetchMeta(driveFileId);
+    if (metaChanged(meta, driveMeta)) return; // someone else is writing; skip
+    let changed = false;
+    for (const mk of missing) {
+      const entry = state.months[mk];
+      if (entry && (entry.count || 0) > 0) continue; // repair territory, not ours
+      const created = await createDriveFile(monthFileName(mk),
+        {schemaVersion: 2, month: mk, transactions: []});
+      state.months[mk] = {...(entry || emptyMonthAggregates()),
+        fileId: created.id, fileName: monthFileName(mk)};
+      if (!monthCache.has(mk) || !monthCache.get(mk).transactions.length) {
+        monthCache.set(mk, {transactions: [], fileId: created.id, meta: created});
       }
-    })
-    .build();
-  picker.setVisible(true);
+      changed = true;
+    }
+    if (changed) {
+      recomputeBalances(state);
+      driveMeta = await updateDriveFile(driveFileId, state);
+      renderAll();
+    }
+  });
+  saveChain = run.catch(() => {});
+  run.catch((e) => setStatus("Loaded (month pre-create skipped: " +
+    e.message + ")"));
 }
 
 /* Save dirty month files, then the index. Before writing anything,
@@ -525,7 +711,8 @@ async function doSaveToDrive(force = false) {
   for (const mk of monthsToSave) {
     const cached = monthCache.get(mk);
     if (!cached) continue;
-    const content = {schemaVersion: 2, month: mk, transactions: cached.transactions};
+    const content = {schemaVersion: 2, month: mk, transactions: cached.transactions,
+      ...(cached.needsRefill ? {needsRefill: true} : {})};
     if (cached.fileId) {
       cached.meta = await updateDriveFile(cached.fileId, content);
     } else if (cached.transactions.length) {
@@ -624,9 +811,10 @@ async function loadFromDrive() {
   hideConflict();
   // Startup loads only the index + current month.
   txMonth = monthKeyOf(todayISO());
-  await loadMonth(txMonth);
+  try { await loadMonth(txMonth); } catch (e) { /* error shown in tab */ }
   setStatus("Loaded from Drive " + new Date().toLocaleTimeString());
   showApp();
+  ensureCurrentAndNextMonthFiles();
 }
 
 /* ---------------- rendering ---------------- */
@@ -747,6 +935,24 @@ function renderCategoryBar() {
 const categoryMatches = (t, filter) =>
   !filter || t.category === filter || t.category.startsWith(filter + ":");
 
+function monthLoadErrorHtml(mk, e) {
+  const is404 = /404/.test(e.message);
+  return '<p class="error">Could not load ' + esc(mk) + ": " + esc(e.message) +
+    (is404
+      ? " — this month file was created outside the app, so Google " +
+        "hides it from the app.</p>" +
+        '<div class="toolbar">' +
+        '<button type="button" data-action="grant-access">' +
+        "Grant access (Picker)</button>" +
+        '<button type="button" class="primary" data-action="repair-months">' +
+        "Repair month files</button></div>" +
+        '<p class="hint">Repair needs no Picker: it creates app-owned ' +
+        "month files, keeps all totals, then Muse refills the " +
+        "transactions. (Settings &gt; Repair month file access does " +
+        "the same.)</p>"
+      : "</p>");
+}
+
 function renderTransactions() {
   if (!txMonth) txMonth = monthKey(todayISO());
   const picker = $("#tx-month");
@@ -760,19 +966,24 @@ function renderTransactions() {
     $("#tx-list").innerHTML = '<p class="empty">Loading ' + esc(txMonth) + '…</p>';
     loadMonth(txMonth).then(renderTransactions)
       .catch((e) => { $("#tx-list").innerHTML =
-        '<p class="error">Could not load ' + esc(txMonth) + ": " + esc(e.message) +
-        (/404/.test(e.message)
-          ? " — this month file was created outside the app; use Settings > Grant access to month files once."
-          : "") + "</p>"; });
+        monthLoadErrorHtml(txMonth, e); });
   } else {
     const rows = [...txs]
       .sort((a, b) => String(b.date).localeCompare(String(a.date)) || b.id - a.id)
       .filter((t) => !accFilter || t.accountId === Number(accFilter))
       .filter((t) => categoryMatches(t, catFilter))
       .filter((t) => !q || (t.category + " " + (t.note || "")).toLowerCase().includes(q));
-    $("#tx-list").innerHTML = rows.map(txRow).join("") ||
+    const cachedMonth = monthCache.get(txMonth);
+    const awaiting = cachedMonth && cachedMonth.needsRefill &&
+      (monthAggregate(txMonth).count || 0) > txs.length;
+    $("#tx-list").innerHTML = (awaiting
+      ? '<p class="error">' + esc(txMonth) + " was repaired and is " +
+        "awaiting refill: totals/balances are preserved (" +
+        monthAggregate(txMonth).count + " transaction(s) in the index), " +
+        'but the records are not in this file yet. Tell Muse "refill".</p>'
+      : "") + (rows.map(txRow).join("") ||
       '<p class="empty">No transactions in ' + esc(txMonth) +
-      (catFilter ? " for category " + esc(catFilter) : "") + '.</p>';
+      (catFilter ? " for category " + esc(catFilter) : "") + '.</p>');
     const spent = rows.filter((t) => t.kind === "expense")
       .reduce((s, t) => s + txBaseCents(t), 0);
     const earned = rows.filter((t) => t.kind === "income")
@@ -797,7 +1008,7 @@ function renderReports() {
     $("#report-body").innerHTML = '<p class="empty">Loading ' + esc(mk) + '…</p>';
     loadMonth(mk).then(renderReports)
       .catch((e) => { $("#report-body").innerHTML =
-        '<p class="error">Could not load ' + esc(mk) + ": " + esc(e.message) + "</p>"; });
+        monthLoadErrorHtml(mk, e); });
     return;
   }
   const agg = monthAggregate(mk);
@@ -1758,6 +1969,11 @@ document.addEventListener("click", (e) => {
       cached.transactions = cached.transactions.filter((t) => t.id !== id);
       persist([txMonth]);
     }
+  } else if (action === "grant-access") {
+    grantMonthFilesAccess();
+  } else if (action === "repair-months") {
+    repairMonthFilesAccess().catch((err) =>
+      setStatus("Repair failed: " + err.message));
   } else if (action === "edit-account") accountForm(accountById(id));
   else if (action === "reconcile") reconcileForm(accountById(id));
   else if (action === "delete-account") {
@@ -1879,9 +2095,12 @@ $("#reload-btn").onclick = () => {
   if (mode !== "demo") loadFromDrive().catch((err) =>
     setStatus("Reload failed: " + err.message));
 };
-$("#grant-btn").onclick = () =>
-  grantMonthFilesAccess().catch((err) =>
-    setStatus("Grant failed: " + err.message));
+$("#grant-btn").onclick = () => grantMonthFilesAccess();
+$("#repair-btn").onclick = () =>
+  repairMonthFilesAccess().catch((err) => {
+    setStatus("Repair failed: " + err.message);
+    alert("Repair failed: " + err.message);
+  });
 $("#conflict-reload").onclick = () =>
   loadFromDrive().catch((err) => setStatus("Reload failed: " + err.message));
 $("#conflict-overwrite").onclick = () => {
