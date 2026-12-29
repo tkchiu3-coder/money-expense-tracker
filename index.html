@@ -42,6 +42,7 @@
     <button data-tab="transactions" type="button">Transactions</button>
     <button data-tab="accounts" type="button">Accounts</button>
     <button data-tab="reports" type="button">Reports</button>
+    <button data-tab="cashflow" type="button">Cash Flow</button>
     <button data-tab="budgets" type="button">Budgets</button>
     <button data-tab="forecast" type="button">Forecast</button>
     <button data-tab="settings" type="button">Settings</button>
@@ -99,6 +100,19 @@
       </label>
     </div>
     <div id="report-body"></div>
+  </section>
+
+  <section id="tab-cashflow" class="tab">
+    <div class="toolbar">
+      <label>Account <select id="cf-account"><option value="">All Accounts</option></select></label>
+      <label>From <input id="cf-from" type="month"></label>
+      <label>To <input id="cf-to" type="month"></label>
+      <button data-cf-preset="all" type="button">All</button>
+      <button data-cf-preset="12" type="button">1Y</button>
+      <button data-cf-preset="60" type="button">5Y</button>
+    </div>
+    <div id="cf-summary"></div>
+    <div id="cf-chart"></div>
   </section>
 
   <section id="tab-budgets" class="tab">

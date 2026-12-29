@@ -29,6 +29,7 @@ let monthCache = new Map(); // "YYYY-MM" -> {transactions, fileId, meta}
 let monthLoading = new Map(); // "YYYY-MM" -> Promise (dedupe loads)
 let txMonth = null;        // month shown in the Transactions tab
 let accountMonth = null;   // month shown in the Accounts tab
+let cfFrom = null, cfTo = null, cfAccountId = ""; // Cash Flow tab state
 let dirtyMonths = new Set(); // months with unsaved changes
 let indexDirty = false;
 let mode = DEMO ? "demo" : "drive";
@@ -131,7 +132,8 @@ function txBaseCentsPure(t, accountsById, baseCurrency, rateLookup) {
 function computeMonthAggregates(transactions, accounts, baseCurrency, rateLookup) {
   const byId = Object.fromEntries(accounts.map((a) => [a.id, a]));
   const agg = {count: transactions.length, incomeBaseCents: 0,
-    expenseBaseCents: 0, categoryExpenseBaseCents: {}, accountDeltas: {},
+    expenseBaseCents: 0, netBaseDeltaCents: 0,
+    categoryExpenseBaseCents: {}, accountDeltas: {},
     accountTxCounts: {}, accountFlowBaseCents: {}};
   const delta = (id, cents) => {
     if (id === null || id === undefined) return;
@@ -147,6 +149,7 @@ function computeMonthAggregates(transactions, accounts, baseCurrency, rateLookup
       delta(t.accountId, -t.amountCents);
       const base = txBaseCentsPure(t, byId, baseCurrency, rateLookup);
       agg.expenseBaseCents += base;
+      agg.netBaseDeltaCents -= base;
       agg.categoryExpenseBaseCents[t.category] =
         (agg.categoryExpenseBaseCents[t.category] || 0) + base;
       const f = agg.accountFlowBaseCents[t.accountId] ||
@@ -156,15 +159,28 @@ function computeMonthAggregates(transactions, accounts, baseCurrency, rateLookup
       delta(t.accountId, t.amountCents);
       const base = txBaseCentsPure(t, byId, baseCurrency, rateLookup);
       agg.incomeBaseCents += base;
+      agg.netBaseDeltaCents += base;
       const f = agg.accountFlowBaseCents[t.accountId] ||
         (agg.accountFlowBaseCents[t.accountId] = {in: 0, out: 0});
       f.in += base;
     } else if (t.kind === "adjustment") {
       delta(t.accountId, t.amountCents); // signed
+      // Stored base amount is absolute; sign follows amountCents.
+      agg.netBaseDeltaCents += Math.sign(t.amountCents) *
+        Math.abs(txBaseCentsPure(t, byId, baseCurrency, rateLookup));
     } else if (t.kind === "transfer") {
       delta(t.accountId, -t.amountCents);
       countTx(t.counterAccountId);
       delta(t.counterAccountId, t.counterAmountCents ?? t.amountCents);
+      // Net base effect: out of source, into destination (own-account
+      // transfers net ~zero; cross-currency uses each side's rate).
+      const counter = byId[t.counterAccountId];
+      const rCounter = !counter ? null : counter.currency === baseCurrency
+        ? 1 : rateLookup(counter.currency);
+      agg.netBaseDeltaCents -=
+        txBaseCentsPure(t, byId, baseCurrency, rateLookup);
+      agg.netBaseDeltaCents += rCounter === null || rCounter === undefined
+        ? 0 : Math.round((t.counterAmountCents ?? t.amountCents) * rCounter);
     }
   }
   return agg;
@@ -200,7 +216,8 @@ function splitCombinedData(raw, rateLookup) {
   const lookup = rateLookup || ((currency) => {
     if (currency === index.baseCurrency) return 1;
     const rows = index.exchangeRates
-      .filter((r) => r.currency === currency && r.baseCurrency === index.baseCurrency)
+      .filter((r) => r.currency === currency &&
+        (r.baseCurrency || index.baseCurrency) === index.baseCurrency)
       .sort((a, b) => String(b.asOfDate).localeCompare(String(a.asOfDate)));
     return rows.length ? rows[0].rate : null;
   });
@@ -261,7 +278,8 @@ const nextMonthKey = (mk) => {
   return d.getUTCFullYear() + "-" + String(d.getUTCMonth() + 1).padStart(2, "0");
 };
 const emptyMonthAggregates = () => ({count: 0, incomeBaseCents: 0,
-  expenseBaseCents: 0, categoryExpenseBaseCents: {}, accountDeltas: {},
+  expenseBaseCents: 0, netBaseDeltaCents: 0,
+  categoryExpenseBaseCents: {}, accountDeltas: {},
   accountTxCounts: {}, accountFlowBaseCents: {}});
 
 /* Begin/end balance for one account in month `mk`, from index
@@ -302,6 +320,52 @@ const MONTH_NAMES = ["Jan","Feb","Mar","Apr","May","Jun",
 function formatMonthLabel(mk) {
   const [y, m] = String(mk).split("-").map(Number);
   return (MONTH_NAMES[m - 1] || mk) + " " + y;
+}
+
+/* Cash Flow series from index aggregates only. Points: the Begin
+   balance of `fromMk`, then each month's End balance through `toMk`
+   (gap months carry forward). All-accounts values are base currency
+   (same totals as the Accounts tab: opening + converted deltas, so
+   older months without netBaseDeltaCents still chart exactly for
+   base-currency accounts); single-account values are that account's
+   currency. Future months are the caller's responsibility to exclude
+   from the default range (see cashFlowDefaultRange). */
+function cashFlowDefaultRange(months, currentMk) {
+  const keys = Object.keys(months || {}).filter((k) => k <= currentMk).sort();
+  return {fromMk: keys.length ? keys[0] : currentMk, toMk: currentMk};
+}
+function monthKeysBetween(fromMk, toMk) {
+  const keys = [];
+  let mk = fromMk;
+  while (mk <= toMk && keys.length < 1200) {
+    keys.push(mk);
+    mk = nextMonthKey(mk);
+  }
+  return keys;
+}
+function cashFlowSeries(accounts, months, opts) {
+  const {accountId, fromMk, toMk, baseCurrency, rateLookup} = opts;
+  const account = accountId
+    ? (accounts || []).find((a) => a.id === Number(accountId)) : null;
+  const beginEnd = (mk) => account
+    ? accountBalancesForMonth(months, account, mk)
+    : (() => { const t = monthBalanceTotals(accounts, months, mk,
+        baseCurrency, rateLookup);
+        return {beginCents: t.beginBaseCents, endCents: t.endBaseCents,
+          missingCurrencies: t.missingCurrencies}; })();
+  const keys = monthKeysBetween(fromMk, toMk);
+  const points = [];
+  let missingCurrencies = [];
+  keys.forEach((mk, i) => {
+    const r = beginEnd(mk);
+    if (r.missingCurrencies) missingCurrencies = r.missingCurrencies;
+    if (i === 0) points.push({mk, label: formatMonthLabel(mk) + " begin",
+      cents: r.beginCents});
+    points.push({mk, label: formatMonthLabel(mk) + " end",
+      cents: r.endCents});
+  });
+  return {points, currency: account ? account.currency : baseCurrency,
+    missingCurrencies};
 }
 /* monthly-storage:end */
 
@@ -365,7 +429,8 @@ function monthAggregate(mk) {
 function rateToBase(currency) {
   if (currency === state.baseCurrency) return 1;
   const rows = state.exchangeRates
-    .filter((r) => r.currency === currency && r.baseCurrency === state.baseCurrency)
+    .filter((r) => r.currency === currency &&
+      (r.baseCurrency || state.baseCurrency) === state.baseCurrency)
     .sort((a, b) => String(b.asOfDate).localeCompare(String(a.asOfDate)));
   return rows.length ? rows[0].rate : null;
 }
@@ -1258,6 +1323,112 @@ function renderReports() {
     </table>`;
 }
 
+
+/* Cash Flow tab: cumulative balance area chart (Palm-style), inline
+   SVG, data from index aggregates only. */
+function renderCashFlow() {
+  const currentMk = monthKey(todayISO());
+  if (!cfFrom || !cfTo) {
+    const d = cashFlowDefaultRange(state.months, currentMk);
+    cfFrom = d.fromMk; cfTo = d.toMk;
+  }
+  if (cfFrom > cfTo) [cfFrom, cfTo] = [cfTo, cfFrom];
+  const sel = $("#cf-account");
+  const selCurrent = sel.value;
+  sel.innerHTML = '<option value="">All Accounts</option>' + state.accounts
+    .map((a) => `<option value="${a.id}">${esc(a.name)} (${esc(a.currency)})</option>`).join("");
+  sel.value = cfAccountId || selCurrent || "";
+  cfAccountId = sel.value;
+  $("#cf-from").value = cfFrom;
+  $("#cf-to").value = cfTo;
+  const {points, currency, missingCurrencies} = cashFlowSeries(
+    state.accounts, state.months,
+    {accountId: cfAccountId, fromMk: cfFrom, toMk: cfTo,
+     baseCurrency: state.baseCurrency, rateToBase});
+  const account = cfAccountId ? accountById(Number(cfAccountId)) : null;
+  const start = points[0], end = points[points.length - 1];
+  const minP = points.reduce((m, p) => p.cents < m.cents ? p : m, points[0]);
+  const maxP = points.reduce((m, p) => p.cents > m.cents ? p : m, points[0]);
+  const change = end.cents - start.cents;
+  $("#cf-summary").innerHTML = `
+    <div class="cards">
+      <div class="card"><div class="label">Start · ${esc(start.label)}</div>
+        <div class="value ${start.cents < 0 ? "neg" : ""}">${fmt(start.cents, currency)}</div></div>
+      <div class="card"><div class="label">End · ${esc(end.label)}${cfTo === currentMk ? " (latest)" : ""}</div>
+        <div class="value ${end.cents < 0 ? "neg" : ""}">${fmt(end.cents, currency)}</div></div>
+      <div class="card"><div class="label">Change</div>
+        <div class="value ${change < 0 ? "neg" : "pos"}">${change >= 0 ? "+" : "−"}${fmt(Math.abs(change), currency)}</div>
+        <div class="sub">${account ? esc(account.name) + " · " + esc(currency)
+          : "All Accounts · net position in " + esc(currency)}</div></div>
+      <div class="card"><div class="label">Range</div>
+        <div class="value" style="font-size:1.05rem">${fmt(minP.cents, currency)} … ${fmt(maxP.cents, currency)}</div>
+        <div class="sub">low ${esc(minP.label)} · high ${esc(maxP.label)}</div></div>
+    </div>
+    ${missingCurrencies.length ? `<p class="error">Missing exchange rate for
+      ${missingCurrencies.map(esc).join(", ")} — those accounts are excluded.
+      Add rates in Settings.</p>` : ""}`;
+  $("#cf-chart").innerHTML = cashFlowSvg(points, currency);
+}
+
+function cashFlowSvg(points, currency) {
+  const W = 820, H = 380, L = 78, R = 14, T = 16, B = 42;
+  const iw = W - L - R, ih = H - T - B;
+  let lo = Math.min(0, ...points.map((p) => p.cents));
+  let hi = Math.max(0, ...points.map((p) => p.cents));
+  if (hi === lo) { hi += 10000; lo -= 10000; }
+  const pad = (hi - lo) * 0.06; hi += pad; lo -= pad;
+  const x = (i) => L + (points.length === 1 ? iw / 2
+    : i / (points.length - 1) * iw);
+  const y = (cents) => T + (hi - cents) / (hi - lo) * ih;
+  const y0 = y(0);
+  // Axis unit: thousand when amounts are large (Palm-style).
+  const maxAbsDollars = Math.max(Math.abs(lo), Math.abs(hi)) / 100;
+  const inThousands = maxAbsDollars >= 10000;
+  const axisVal = (cents) => {
+    const d = cents / 100;
+    const v = inThousands ? d / 1000 : d;
+    return (Math.round(v * 10) / 10).toLocaleString("en-HK",
+      {maximumFractionDigits: 1});
+  };
+  const ticks = [];
+  for (let i = 0; i <= 4; i++) {
+    const cents = lo + (hi - lo) * i / 4;
+    ticks.push(`<line x1="${L}" x2="${W - R}" y1="${y(cents)}" y2="${y(cents)}"
+        class="cf-grid"/>
+      <text x="${L - 8}" y="${y(cents) + 4}" text-anchor="end"
+        class="cf-axis">${axisVal(cents)}</text>`);
+  }
+  const line = points.map((p, i) =>
+    (i ? "L" : "M") + x(i).toFixed(1) + "," + y(p.cents).toFixed(1)).join(" ");
+  const area = line + ` L${x(points.length - 1).toFixed(1)},${y0.toFixed(1)}` +
+    ` L${x(0).toFixed(1)},${y0.toFixed(1)} Z`;
+  const labelIdx = new Set();
+  const nLabels = Math.min(6, points.length);
+  for (let i = 0; i < nLabels; i++)
+    labelIdx.add(Math.round(i * (points.length - 1) / Math.max(1, nLabels - 1)));
+  const xLabels = [...labelIdx].map((i) =>
+    `<text x="${x(i)}" y="${H - 14}" text-anchor="middle" class="cf-axis">${
+      esc(formatMonthLabel(points[i].mk))}</text>`).join("");
+  const dots = points.map((p, i) =>
+    `<circle cx="${x(i).toFixed(1)}" cy="${y(p.cents).toFixed(1)}" r="7"
+       class="cf-dot"><title>${esc(p.label)}: ${esc(fmt(p.cents, currency))}</title></circle>`).join("");
+  return `<p class="hint">Cumulative balance · Unit: ${
+      inThousands ? "thousand (" + esc(currency) + ")" : esc(currency)}
+      · tap/hover a point for its month and balance</p>
+    <svg viewBox="0 0 ${W} ${H}" class="cf-svg" role="img"
+      aria-label="Cash flow cumulative balance chart">
+      <defs><clipPath id="cf-below-zero">
+        <rect x="${L}" y="${y0}" width="${iw}" height="${Math.max(0, T + ih - y0)}"/>
+      </clipPath></defs>
+      ${ticks.join("")}
+      <path d="${area}" class="cf-area"/>
+      <path d="${area}" class="cf-area-neg" clip-path="url(#cf-below-zero)"/>
+      <path d="${line}" class="cf-line"/>
+      <line x1="${L}" x2="${W - R}" y1="${y0}" y2="${y0}" class="cf-zero"/>
+      ${dots}${xLabels}
+    </svg>`;
+}
+
 function renderBudgets() {
   const spent = monthAggregate(monthKey(todayISO())).categoryExpenseBaseCents || {};
   $("#budget-list").innerHTML = state.budgets.map((b) => {
@@ -1363,7 +1534,7 @@ function renderSettings() {
 function renderAll() {
   if (!state) return;
   renderOverview(); renderTransactions(); renderAccounts();
-  renderReports(); renderBudgets(); renderForecast(); renderSettings();
+  renderReports(); renderCashFlow(); renderBudgets(); renderForecast(); renderSettings();
 }
 
 /* ---------------- forms ---------------- */
@@ -2257,6 +2428,29 @@ $("#tx-month").onchange = (e) => {
   renderTransactions(); // loads that month on demand
 };
 $("#report-month").onchange = renderReports;
+$("#cf-account").onchange = (e) => { cfAccountId = e.target.value; renderCashFlow(); };
+$("#cf-from").onchange = (e) => {
+  if (!isMonthKey(e.target.value)) return;
+  cfFrom = e.target.value; renderCashFlow();
+};
+$("#cf-to").onchange = (e) => {
+  if (!isMonthKey(e.target.value)) return;
+  cfTo = e.target.value; renderCashFlow();
+};
+document.querySelectorAll("[data-cf-preset]").forEach((btn) => {
+  btn.onclick = () => {
+    const currentMk = monthKey(todayISO());
+    const preset = btn.dataset.cfPreset;
+    if (preset === "all") {
+      const d = cashFlowDefaultRange(state.months, currentMk);
+      cfFrom = d.fromMk; cfTo = d.toMk;
+    } else {
+      cfTo = currentMk;
+      cfFrom = shiftMonthKey(currentMk, -(Number(preset) - 1));
+    }
+    renderCashFlow();
+  };
+});
 $("#base-currency").onchange = async (e) => {
   // Base-currency aggregates are stored per month, so recompute them
   // all: this is the one settings change that loads every month.
