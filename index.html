@@ -47,12 +47,25 @@
     <button data-tab="settings" type="button">Settings</button>
   </nav>
 
+  <div class="toolbar" id="category-bar">
+    <label>Category
+      <select id="category-filter"><option value="">All categories</option></select>
+    </label>
+    <span id="category-summary" class="hint"></span>
+  </div>
+
   <section id="tab-overview" class="tab active"></section>
 
   <section id="tab-transactions" class="tab">
     <div class="toolbar">
       <button id="add-tx-btn" type="button" class="primary">+ Add transaction</button>
-      <label>Month <input id="tx-month" type="month"></label>
+      <label>Month
+        <button id="tx-month-prev-year" type="button" title="Previous year">«</button>
+        <button id="tx-month-prev" type="button" title="Previous month">‹</button>
+        <input id="tx-month" type="month">
+        <button id="tx-month-next" type="button" title="Next month">›</button>
+        <button id="tx-month-next-year" type="button" title="Next year">»</button>
+      </label>
       <input id="tx-search" type="search" placeholder="Search note / category (this month)">
       <select id="tx-filter-account"><option value="">All accounts</option></select>
     </div>
@@ -68,7 +81,13 @@
 
   <section id="tab-reports" class="tab">
     <div class="toolbar">
-      <label>Month <input id="report-month" type="month"></label>
+      <label>Month
+        <button id="report-month-prev-year" type="button" title="Previous year">«</button>
+        <button id="report-month-prev" type="button" title="Previous month">‹</button>
+        <input id="report-month" type="month">
+        <button id="report-month-next" type="button" title="Next month">›</button>
+        <button id="report-month-next-year" type="button" title="Next year">»</button>
+      </label>
     </div>
     <div id="report-body"></div>
   </section>
@@ -107,10 +126,15 @@
       </label>
       <button id="reload-btn" type="button">Reload from Drive</button>
       <button id="save-btn" type="button">Save now</button>
+      <button id="grant-btn" type="button">Grant access to month files</button>
     </div>
     <p class="hint">Import JSON replaces all data. Import CSV appends
       transactions (English/Chinese headers auto-detected, missing accounts
       created, exact duplicates skipped).</p>
+    <p class="hint">Month files created outside this app (e.g. inserted by
+      Muse) are invisible to it under Google's per-file permission until
+      you grant access: tap "Grant access to month files" and select all
+      money-expense-tracker-YYYY-MM.json files once.</p>
     <p class="hint" id="storage-info"></p>
   </section>
 </main>

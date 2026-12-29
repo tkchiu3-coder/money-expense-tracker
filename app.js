@@ -443,6 +443,52 @@ function loadMonth(mk) {
 }
 const ensureMonths = (mks) => Promise.all([...new Set(mks)].map(loadMonth));
 
+/* Google Picker grant: month files created outside this app (e.g. by
+   Muse via its Drive connection) return 404 under drive.file until the
+   user selects them in Picker once, which grants this app access. */
+let pickerLoaded = null;
+function loadPickerApi() {
+  if (!pickerLoaded) {
+    pickerLoaded = new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = "https://apis.google.com/js/api.js";
+      s.onload = () => window.gapi.load("picker", {callback: resolve});
+      s.onerror = () => reject(new Error("Could not load Google Picker."));
+      document.head.appendChild(s);
+    });
+  }
+  return pickerLoaded;
+}
+async function grantMonthFilesAccess() {
+  if (!CONFIG.GOOGLE_API_KEY) {
+    alert("Picker is not configured yet (missing API key).");
+    return;
+  }
+  if (!accessToken) { startRedirectAuth(); return; }
+  await loadPickerApi();
+  const view = new google.picker.DocsView(google.picker.ViewId.DOCS)
+    .setMimeTypes("application/json")
+    .setQuery("money-expense-tracker-")
+    .setIncludeFolders(false);
+  const picker = new google.picker.PickerBuilder()
+    .setAppId(CONFIG.GOOGLE_PROJECT_NUMBER)
+    .setOAuthToken(accessToken)
+    .setDeveloperKey(CONFIG.GOOGLE_API_KEY)
+    .addView(view)
+    .enableFeature(google.picker.Feature.MULTISELECT_ENABLED)
+    .setTitle("Select all money-expense-tracker month files")
+    .setCallback((data) => {
+      if (data.action === google.picker.Action.PICKED) {
+        const n = (data.docs || []).length;
+        setStatus("Access granted to " + n + " file(s); reloading…");
+        monthCache.clear();
+        renderAll();
+      }
+    })
+    .build();
+  picker.setVisible(true);
+}
+
 /* Save dirty month files, then the index. Before writing anything,
    re-check modifiedTime/version of the index and every dirty month
    file; if someone else (e.g. Muse inserting a transaction) changed
@@ -682,25 +728,59 @@ function txRow(t) {
   </div>`;
 }
 
+/* Top category bar: parents plus indented subcategories; selecting a
+   parent matches all its subcategories. */
+function renderCategoryBar() {
+  const sel = $("#category-filter");
+  const current = sel.value;
+  const cats = knownCategories();
+  const parents = [...new Set(cats.map((c) => c.split(":")[0]))].sort();
+  let html = '<option value="">All categories</option>';
+  for (const p of parents) {
+    html += `<option value="${esc(p)}">${esc(p)}</option>`;
+    for (const c of cats.filter((x) => x.startsWith(p + ":")).sort())
+      html += `<option value="${esc(c)}">&nbsp;&nbsp;${esc(c)}</option>`;
+  }
+  sel.innerHTML = html;
+  sel.value = current;
+}
+const categoryMatches = (t, filter) =>
+  !filter || t.category === filter || t.category.startsWith(filter + ":");
+
 function renderTransactions() {
   if (!txMonth) txMonth = monthKey(todayISO());
   const picker = $("#tx-month");
   if (picker && picker.value !== txMonth) picker.value = txMonth;
+  renderCategoryBar();
   const q = ($("#tx-search").value || "").toLowerCase();
   const accFilter = $("#tx-filter-account").value;
+  const catFilter = $("#category-filter").value;
   const txs = loadedTx(txMonth);
   if (txs === null) {
     $("#tx-list").innerHTML = '<p class="empty">Loading ' + esc(txMonth) + '…</p>';
     loadMonth(txMonth).then(renderTransactions)
       .catch((e) => { $("#tx-list").innerHTML =
-        '<p class="error">Could not load ' + esc(txMonth) + ": " + esc(e.message) + "</p>"; });
+        '<p class="error">Could not load ' + esc(txMonth) + ": " + esc(e.message) +
+        (/404/.test(e.message)
+          ? " — this month file was created outside the app; use Settings > Grant access to month files once."
+          : "") + "</p>"; });
   } else {
     const rows = [...txs]
       .sort((a, b) => String(b.date).localeCompare(String(a.date)) || b.id - a.id)
       .filter((t) => !accFilter || t.accountId === Number(accFilter))
+      .filter((t) => categoryMatches(t, catFilter))
       .filter((t) => !q || (t.category + " " + (t.note || "")).toLowerCase().includes(q));
     $("#tx-list").innerHTML = rows.map(txRow).join("") ||
-      '<p class="empty">No transactions in ' + esc(txMonth) + '.</p>';
+      '<p class="empty">No transactions in ' + esc(txMonth) +
+      (catFilter ? " for category " + esc(catFilter) : "") + '.</p>';
+    const spent = rows.filter((t) => t.kind === "expense")
+      .reduce((s, t) => s + txBaseCents(t), 0);
+    const earned = rows.filter((t) => t.kind === "income")
+      .reduce((s, t) => s + txBaseCents(t), 0);
+    $("#category-summary").textContent = catFilter
+      ? txMonth + " · " + rows.length + " transaction(s) · spent " +
+        fmt(spent) + (earned ? " · income " + fmt(earned) : "")
+      : "";
   }
   const sel = $("#tx-filter-account");
   const current = sel.value;
@@ -1717,6 +1797,33 @@ $("#add-recurring-btn").onclick = () => recurringForm(null);
 $("#add-rate-btn").onclick = () => rateForm();
 $("#tx-search").oninput = renderTransactions;
 $("#tx-filter-account").onchange = renderTransactions;
+$("#category-filter").onchange = () => {
+  // Jump to Transactions so the category's records are what you see.
+  document.querySelector('[data-tab="transactions"]').click();
+  renderTransactions();
+};
+const shiftMonthKey = (mk, delta) => {
+  const [y, m] = mk.split("-").map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+};
+const shiftTxMonth = (delta) => {
+  txMonth = shiftMonthKey(txMonth || monthKey(todayISO()), delta);
+  renderTransactions();
+};
+const shiftReportMonth = (delta) => {
+  const input = $("#report-month");
+  input.value = shiftMonthKey(input.value || monthKey(todayISO()), delta);
+  renderReports();
+};
+$("#tx-month-prev").onclick = () => shiftTxMonth(-1);
+$("#tx-month-next").onclick = () => shiftTxMonth(1);
+$("#tx-month-prev-year").onclick = () => shiftTxMonth(-12);
+$("#tx-month-next-year").onclick = () => shiftTxMonth(12);
+$("#report-month-prev").onclick = () => shiftReportMonth(-1);
+$("#report-month-next").onclick = () => shiftReportMonth(1);
+$("#report-month-prev-year").onclick = () => shiftReportMonth(-12);
+$("#report-month-next-year").onclick = () => shiftReportMonth(12);
 $("#tx-month").onchange = (e) => {
   if (!isMonthKey(e.target.value)) return;
   txMonth = e.target.value;
@@ -1772,6 +1879,9 @@ $("#reload-btn").onclick = () => {
   if (mode !== "demo") loadFromDrive().catch((err) =>
     setStatus("Reload failed: " + err.message));
 };
+$("#grant-btn").onclick = () =>
+  grantMonthFilesAccess().catch((err) =>
+    setStatus("Grant failed: " + err.message));
 $("#conflict-reload").onclick = () =>
   loadFromDrive().catch((err) => setStatus("Reload failed: " + err.message));
 $("#conflict-overwrite").onclick = () => {
