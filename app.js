@@ -945,7 +945,7 @@ function overviewAccountsHtml() {
   const byName = (x, y) => x.name.localeCompare(y.name, undefined,
     {sensitivity: "base", numeric: true});
   const isArchived = (a) => /^z/i.test(a.name.trim());
-  const groups = [["bank", "Bank"], ["credit", "Credit"], ["cash", "Cash"]];
+  const groups = [["cash", "Cash"], ["credit", "Credit"], ["bank", "Bank"]];
   const anyArchived = state.accounts.some(isArchived);
   const allExpanded = groups.every(([type]) =>
     !state.accounts.some((a) => a.type === type && isArchived(a)) ||
@@ -1002,8 +1002,6 @@ function renderOverview() {
       <div class="card"><div class="label">Net position</div>
         <div class="value ${net < 0 ? "neg" : ""}">${fmt(net)}</div>
         <div class="sub">base ${esc(state.baseCurrency)}</div></div>
-      <div class="card"><div class="label">Assets (cash + bank)</div>
-        <div class="value">${fmt(assets)}</div></div>
       <div class="card"><div class="label">Card amounts owed</div>
         <div class="value ${owed ? "neg" : ""}">${fmt(owed)}</div></div>
       <div class="card"><div class="label">This month</div>
