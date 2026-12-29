@@ -29,6 +29,19 @@ let monthCache = new Map(); // "YYYY-MM" -> {transactions, fileId, meta}
 let monthLoading = new Map(); // "YYYY-MM" -> Promise (dedupe loads)
 let txMonth = null;        // month shown in the Transactions tab
 let accountMonth = null;   // month shown in the Accounts tab
+let sharedMonth = null;    // selected month kept across Transactions/Accounts/Reports
+function setSharedMonth(mk) {
+  if (!mk) return;
+  sharedMonth = mk; txMonth = mk; accountMonth = mk;
+  for (const id of ["#tx-month", "#account-month", "#report-month"]) {
+    const el = document.querySelector(id);
+    if (el && el.value !== mk) el.value = mk;
+  }
+}
+function getSharedMonth() {
+  if (!sharedMonth) setSharedMonth(monthKeyOf(todayISO()));
+  return sharedMonth;
+}
 let cfFrom = null, cfTo = null, cfAccountId = ""; // Cash Flow tab state
 let cfRangeTouched = false; // user picked a range/preset manually
 let dirtyMonths = new Set(); // months with unsaved changes
@@ -1060,7 +1073,7 @@ function accountMonthRow(a, mk, isCurrent) {
 }
 
 function renderAccounts() {
-  if (!accountMonth) accountMonth = monthKey(todayISO());
+  accountMonth = getSharedMonth();
   const picker = $("#account-month");
   if (picker && picker.value !== accountMonth) picker.value = accountMonth;
   const mk = accountMonth;
@@ -1230,7 +1243,7 @@ function dayGroupHeader(g) {
 }
 
 function renderTransactions() {
-  if (!txMonth) txMonth = monthKey(todayISO());
+  txMonth = getSharedMonth();
   const picker = $("#tx-month");
   if (picker && picker.value !== txMonth) picker.value = txMonth;
   renderCategoryBar();
@@ -1280,8 +1293,8 @@ function renderTransactions() {
 
 function renderReports() {
   const input = $("#report-month");
-  if (!input.value) input.value = monthKey(todayISO());
-  const mk = input.value;
+  const mk = getSharedMonth();
+  if (input.value !== mk) input.value = mk;
   if (loadedTx(mk) === null && mode !== "demo") {
     $("#report-body").innerHTML = '<p class="empty">Loading ' + esc(mk) + '…</p>';
     loadMonth(mk).then(renderReports)
@@ -1371,7 +1384,7 @@ function renderCashFlow() {
   const {points, currency, missingCurrencies} = cashFlowSeries(
     state.accounts, state.months,
     {accountId: cfAccountId, fromMk: cfFrom, toMk: cfTo,
-     baseCurrency: state.baseCurrency, rateToBase});
+     baseCurrency: state.baseCurrency, rateLookup: rateToBase});
   const account = cfAccountId ? accountById(Number(cfAccountId)) : null;
   const start = points[0], end = points[points.length - 1];
   const minP = points.reduce((m, p) => p.cents < m.cents ? p : m, points[0]);
@@ -1698,7 +1711,7 @@ function txForm(existing) {
     const affected = moveTransaction(monthsTx, record);
     rememberCategory(record.category);
     if (!existing) state.nextTransactionId++;
-    txMonth = targetMonth;
+    setSharedMonth(targetMonth);
     persist(affected);
   });
 }
@@ -2434,12 +2447,11 @@ const shiftMonthKey = (mk, delta) => {
   return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
 };
 const shiftTxMonth = (delta) => {
-  txMonth = shiftMonthKey(txMonth || monthKey(todayISO()), delta);
+  setSharedMonth(shiftMonthKey(getSharedMonth(), delta));
   renderTransactions();
 };
 const shiftReportMonth = (delta) => {
-  const input = $("#report-month");
-  input.value = shiftMonthKey(input.value || monthKey(todayISO()), delta);
+  setSharedMonth(shiftMonthKey(getSharedMonth(), delta));
   renderReports();
 };
 $("#tx-month-prev").onclick = () => shiftTxMonth(-1);
@@ -2451,7 +2463,7 @@ $("#report-month-next").onclick = () => shiftReportMonth(1);
 $("#report-month-prev-year").onclick = () => shiftReportMonth(-12);
 $("#report-month-next-year").onclick = () => shiftReportMonth(12);
 const shiftAccountMonth = (delta) => {
-  accountMonth = shiftMonthKey(accountMonth || monthKey(todayISO()), delta);
+  setSharedMonth(shiftMonthKey(getSharedMonth(), delta));
   renderAccounts(); // aggregates only; no month file download
 };
 $("#account-month-prev").onclick = () => shiftAccountMonth(-1);
@@ -2460,15 +2472,19 @@ $("#account-month-prev-year").onclick = () => shiftAccountMonth(-12);
 $("#account-month-next-year").onclick = () => shiftAccountMonth(12);
 $("#account-month").onchange = (e) => {
   if (!isMonthKey(e.target.value)) return;
-  accountMonth = e.target.value;
+  setSharedMonth(e.target.value);
   renderAccounts();
 };
 $("#tx-month").onchange = (e) => {
   if (!isMonthKey(e.target.value)) return;
-  txMonth = e.target.value;
+  setSharedMonth(e.target.value);
   renderTransactions(); // loads that month on demand
 };
-$("#report-month").onchange = renderReports;
+$("#report-month").onchange = (e) => {
+  if (!isMonthKey(e.target.value)) return;
+  setSharedMonth(e.target.value);
+  renderReports();
+};
 $("#cf-account").onchange = (e) => { cfAccountId = e.target.value; renderCashFlow(); };
 $("#cf-from").onchange = (e) => {
   if (!isMonthKey(e.target.value)) return;
