@@ -192,3 +192,7 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
   color: var(--muted); font: inherit; font-weight: 600;
   padding: .55rem .15rem; cursor: pointer; }
 .overview-accounts-head .grow { flex: 1 1 auto; }
+
+.register-link { cursor: pointer; }
+.register-link:hover .title { text-decoration: underline; }
+.register-title { margin: 0; font-size: 1.15rem; }

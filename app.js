@@ -1051,7 +1051,8 @@ function accountMonthRow(a, mk, isCurrent) {
     baseBegin !== null && baseEnd !== null && (beginCents || endCents);
   const meta = [extra, showBase ? `≈ ${fmt(baseBegin)} → ${fmt(baseEnd)}` : ""]
     .filter(Boolean).join(" · ");
-  return `<div class="account-grid-row">
+  return `<div class="account-grid-row register-link" data-action="open-register"
+      data-id="${a.id}" title="Open account register">
     <div class="grow"><div class="title">${esc(a.name)}</div>
       ${meta ? `<div class="meta">${esc(meta)}</div>` : ""}</div>
     <div class="amount ${beginCents < 0 ? "neg" : ""}">
@@ -1111,25 +1112,42 @@ function renderAccounts() {
     (groupHtml || '<p class="empty">No accounts yet.</p>');
 }
 
-function txRow(t) {
+/* perspectiveId (Account Register): show the row from that account's
+   point of view — a transfer INTO it is +counterAmount in its own
+   currency, a transfer out is −amount. Without it, Transactions view
+   keeps the source-account perspective. */
+function txRow(t, perspectiveId) {
   const acc = accountById(t.accountId);
   const counter = accountById(t.counterAccountId);
-  const sign = t.kind === "income" ? "+" :
+  const incoming = perspectiveId != null && t.kind === "transfer" &&
+    t.counterAccountId === perspectiveId && t.accountId !== perspectiveId;
+  const outgoing = perspectiveId != null && t.kind === "transfer" && !incoming;
+  const sign = incoming || t.kind === "income" ? "+" :
     t.kind === "adjustment" ? (t.amountCents >= 0 ? "+" : "−") : "−";
-  const cls = t.kind === "income" || (t.kind === "adjustment" && t.amountCents >= 0)
-    ? "pos" : t.kind === "transfer" ? "" : "neg";
+  const cls = incoming || t.kind === "income" ||
+      (t.kind === "adjustment" && t.amountCents >= 0)
+    ? "pos" : t.kind === "transfer" && !outgoing ? "" : "neg";
   const orig = t.currency && acc && t.currency !== acc.currency
     ? ` · orig ${fmt(t.originalAmountCents, t.currency)} @ ${t.rateToAccount}` : "";
-  const dest = t.kind === "transfer" && counter
+  const dest = incoming
+    ? ` ← ${esc(acc ? acc.name : "?")}`
+    : t.kind === "transfer" && counter
     ? ` → ${esc(counter.name)} ${fmt(t.counterAmountCents ?? t.amountCents, counter.currency)}` : "";
+  const shownAccount = incoming ? counter : acc;
+  const shownCents = incoming
+    ? Math.abs(t.counterAmountCents ?? t.amountCents)
+    : Math.abs(t.amountCents);
+  const shownBase = incoming && counter
+    ? toBaseCents(t.counterAmountCents ?? t.amountCents, counter.currency)
+    : txBaseCents(t);
   return `<div class="row">
     <div class="grow">
       <div class="title">${esc(t.category)}${t.note ? " — " + esc(t.note) : ""}</div>
-      <div class="meta">${esc(t.date)} · ${esc(acc ? acc.name : "?")} · ${esc(t.kind)}${dest}${esc(orig)}${t.scheduled ? " · scheduled: " + esc(t.scheduled) : ""}</div>
+      <div class="meta">${esc(t.date)} · ${esc(shownAccount ? shownAccount.name : "?")} · ${esc(t.kind)}${dest}${esc(orig)}${t.scheduled ? " · scheduled: " + esc(t.scheduled) : ""}</div>
     </div>
-    <div class="amount ${cls}">${sign}${fmt(Math.abs(t.amountCents), acc ? acc.currency : state.baseCurrency)}
-      ${acc && acc.currency !== state.baseCurrency
-        ? `<div class="meta">≈ ${fmt(txBaseCents(t))}</div>` : ""}
+    <div class="amount ${cls}">${sign}${fmt(shownCents, shownAccount ? shownAccount.currency : state.baseCurrency)}
+      ${shownAccount && shownAccount.currency !== state.baseCurrency && shownBase !== null
+        ? `<div class="meta">≈ ${fmt(Math.abs(shownBase))}</div>` : ""}
     </div>
     <button class="small" data-action="edit-tx" data-id="${t.id}" type="button">Edit</button>
     <button class="small danger" data-action="delete-tx" data-id="${t.id}" type="button">Delete</button>
@@ -1280,6 +1298,125 @@ function renderTransactions() {
   sel.innerHTML = '<option value="">All accounts</option>' + state.accounts
     .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
   sel.value = current;
+}
+
+/* ---------------- Account Register ----------------
+   Opened by clicking an account in Accounts view. Like Transactions,
+   but only the selected account's records (transfers in AND out),
+   shown from that account's perspective, with an account selector
+   on top to switch without going back. */
+let registerAccountId = null;
+
+function openRegister(accountId) {
+  registerAccountId = accountId;
+  document.querySelectorAll("#tabs button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.tab === "accounts"));
+  document.querySelectorAll(".tab").forEach((sec) =>
+    sec.classList.toggle("active", sec.id === "tab-register"));
+  $("#category-bar").hidden = true;
+  renderRegister();
+}
+
+/* Signed base-currency effect of a transaction on one account:
+   income/transfer-in positive, expense/transfer-out negative. */
+function registerSignedBaseCents(t, accountId) {
+  if (t.kind === "transfer" && t.counterAccountId === accountId &&
+      t.accountId !== accountId) {
+    const counter = accountById(t.counterAccountId);
+    const base = counter
+      ? toBaseCents(t.counterAmountCents ?? t.amountCents, counter.currency)
+      : null;
+    return base === null ? txBaseCents(t) : base;
+  }
+  const base = Math.abs(txBaseCents(t));
+  if (t.kind === "income") return base;
+  if (t.kind === "adjustment") return t.amountCents >= 0 ? base : -base;
+  return -base; // expense or transfer out
+}
+
+function registerDayHeader(g, accountId) {
+  let inCents = 0, outCents = 0;
+  for (const t of g.rows) {
+    const signed = registerSignedBaseCents(t, accountId);
+    if (signed >= 0) inCents += signed; else outCents += -signed;
+  }
+  const net = inCents - outCents;
+  const parts = [];
+  if (inCents) parts.push('<span class="pos">in +' + fmt(inCents) + "</span>");
+  if (outCents) parts.push('<span class="neg">out −' + fmt(outCents) + "</span>");
+  parts.push("net " + (net >= 0 ? "+" : "−") + fmt(Math.abs(net)));
+  return '<div class="day-group-header">' +
+    '<div><span class="day-title">' + esc(formatDayLabel(g.date)) +
+    '</span> <span class="meta">' + g.count +
+    (g.count === 1 ? " transaction" : " transactions") + "</span></div>" +
+    '<div class="day-totals">' + parts.join(" · ") + "</div></div>";
+}
+
+function renderRegister() {
+  const section = $("#tab-register");
+  if (!section || !section.classList.contains("active") || !state) return;
+  if (!accountById(registerAccountId)) {
+    registerAccountId = state.accounts.length ? state.accounts[0].id : null;
+  }
+  const account = accountById(registerAccountId);
+  // Account selector: grouped Cash / Credit / Bank, alphabetical,
+  // archived (Z…) accounts included.
+  const byName = (x, y) => x.name.localeCompare(y.name, undefined,
+    {sensitivity: "base", numeric: true});
+  const sel = $("#register-account");
+  sel.innerHTML = [["cash", "Cash"], ["credit", "Credit"], ["bank", "Bank"]]
+    .map(([type, label]) => {
+      const accounts = state.accounts.filter((a) => a.type === type)
+        .sort(byName);
+      return accounts.length
+        ? `<optgroup label="${label}">` + accounts.map((a) =>
+            `<option value="${a.id}">${esc(a.name)}</option>`).join("") +
+          "</optgroup>"
+        : "";
+    }).join("");
+  if (account) sel.value = String(account.id);
+  const mk = getSharedMonth();
+  txMonth = mk; // edit/delete act on the displayed month
+  const picker = $("#register-month");
+  if (picker && picker.value !== mk) picker.value = mk;
+  if (!account) {
+    $("#register-summary").innerHTML = "";
+    $("#register-list").innerHTML = '<p class="empty">No accounts yet.</p>';
+    return;
+  }
+  const {beginCents, endCents} =
+    accountBalancesForMonth(state.months, account, mk);
+  const txs = loadedTx(mk);
+  const rows = txs === null ? null : [...txs]
+    .filter((t) => t.accountId === account.id ||
+      t.counterAccountId === account.id)
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)) || b.id - a.id);
+  $("#register-summary").innerHTML =
+    `<div class="account-totals"><div><span class="day-title">${esc(account.name)}</span>
+     <span class="meta">${esc(account.type)} · ${esc(account.currency)} · ${esc(mk)}</span></div>
+     <div class="day-totals">Begin <span class="${beginCents < 0 ? "neg" : ""}">${fmt(beginCents, account.currency)}</span>
+     · End <span class="${endCents < 0 ? "neg" : ""}">${fmt(endCents, account.currency)}</span>
+     ${rows ? "· " + rows.length + (rows.length === 1 ? " transaction" : " transactions") : ""}</div></div>`;
+  if (txs === null) {
+    $("#register-list").innerHTML = '<p class="empty">Loading ' + esc(mk) + '…</p>';
+    loadMonth(mk).then(renderRegister)
+      .catch((e) => { $("#register-list").innerHTML =
+        monthLoadErrorHtml(mk, e); });
+    return;
+  }
+  const cachedMonth = monthCache.get(mk);
+  const awaiting = cachedMonth && cachedMonth.needsRefill &&
+    (monthAggregate(mk).count || 0) > txs.length;
+  $("#register-list").innerHTML = (awaiting
+    ? '<p class="error">' + esc(mk) + " was repaired and is awaiting " +
+      "refill: totals/balances are preserved, but the records are not " +
+      'in this file yet. Tell Muse "refill".</p>'
+    : "") + (groupTransactionsByDay(rows, txBaseCents)
+      .map((g) => registerDayHeader(g, account.id) +
+        g.rows.map((t) => txRow(t, account.id)).join(""))
+      .join("") ||
+    '<p class="empty">No transactions for ' + esc(account.name) +
+    " in " + esc(mk) + '.</p>');
 }
 
 function renderReports() {
@@ -1566,8 +1703,8 @@ function renderAll() {
   if (!state) return;
   // Isolate each tab: one tab throwing must not leave later tabs blank.
   for (const render of [renderOverview, renderTransactions, renderAccounts,
-      renderReports, renderCashFlow, renderBudgets, renderForecast,
-      renderSettings]) {
+      renderRegister, renderReports, renderCashFlow, renderBudgets,
+      renderForecast, renderSettings]) {
     try { render(); }
     catch (e) { console.error(render.name, e); }
   }
@@ -2371,6 +2508,8 @@ document.addEventListener("click", (e) => {
       cached.transactions = cached.transactions.filter((t) => t.id !== id);
       persist([txMonth]);
     }
+  } else if (action === "open-register") {
+    openRegister(id);
   } else if (action === "toggle-archived") {
     const type = btn.dataset.type;
     if (overviewArchivedExpanded.has(type)) {
@@ -2486,6 +2625,25 @@ $("#report-month").onchange = (e) => {
   if (!isMonthKey(e.target.value)) return;
   setSharedMonth(e.target.value);
   renderReports();
+};
+$("#register-back").onclick = () =>
+  document.querySelector('[data-tab="accounts"]').click();
+$("#register-account").onchange = (e) => {
+  registerAccountId = Number(e.target.value);
+  renderRegister();
+};
+const shiftRegisterMonth = (delta) => {
+  setSharedMonth(shiftMonthKey(getSharedMonth(), delta));
+  renderRegister();
+};
+$("#register-month-prev").onclick = () => shiftRegisterMonth(-1);
+$("#register-month-next").onclick = () => shiftRegisterMonth(1);
+$("#register-month-prev-year").onclick = () => shiftRegisterMonth(-12);
+$("#register-month-next-year").onclick = () => shiftRegisterMonth(12);
+$("#register-month").onchange = (e) => {
+  if (!isMonthKey(e.target.value)) return;
+  setSharedMonth(e.target.value);
+  renderRegister();
 };
 $("#cf-account").onchange = (e) => { cfAccountId = e.target.value; renderCashFlow(); };
 $("#cf-from").onchange = (e) => {
