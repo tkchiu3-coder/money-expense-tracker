@@ -221,16 +221,22 @@ function handleRedirectToken() {
 }
 
 async function driveFetch(url, options = {}, retry = true) {
-  const token = await getToken(false);
+  if (!accessToken || Date.now() >= tokenExpiry - 60000) {
+    // Token expired: full-page redirect re-auth (no popup).
+    setStatus("Redirecting to Google sign-in…");
+    startRedirectAuth();
+    throw new Error("Sign-in expired, redirecting…");
+  }
   const resp = await fetch(url, {
     ...options,
-    headers: {...(options.headers || {}), Authorization: "Bearer " + token}
+    headers: {...(options.headers || {}), Authorization: "Bearer " + accessToken}
   });
   if (resp.status === 401 && retry) {
     accessToken = null; tokenExpiry = 0;
     try { sessionStorage.removeItem(SS_TOKEN); } catch (e) { /* ignore */ }
-    await getToken(true);           // silent failed already; go interactive
-    return driveFetch(url, options, false);
+    setStatus("Redirecting to Google sign-in…");
+    startRedirectAuth();
+    throw new Error("Sign-in expired, redirecting…");
   }
   if (!resp.ok) {
     const text = await resp.text().catch(() => "");
@@ -1314,48 +1320,33 @@ $("#conflict-dismiss").onclick = hideConflict;
   if (DEMO) { startDemo(); return; }
   $("#signin-screen").hidden = false;
   setStatus("Not signed in");
-  // Sign in with Google by default: redirect token, saved token, silent
-  // re-auth, then one automatic full-page redirect if still needed.
+  // Sign in with Google by default, no popup: redirect token or saved
+  // token, otherwise one automatic full-page redirect to Google.
+  // (GIS silent re-auth still opens a popup, which webviews block.)
   // Add ?manual=1 to the URL to stay on the sign-in screen instead.
   const manual = new URLSearchParams(location.search).has("manual");
-  try {
-    setStatus("Signing in with Google…");
-    if (!handleRedirectToken() && !restoreToken()) {
-      await initTokenClient();
-      await silentToken();
+  if (handleRedirectToken() || restoreToken()) {
+    try {
+      setStatus("Signing in with Google…");
+      mode = "drive";
+      await loadFromDrive();
+      return;
+    } catch (err) {
+      setStatus("Not signed in");
     }
-    mode = "drive";
-    await loadFromDrive();
-    return;
-  } catch (err) {
-    setStatus("Not signed in");
-    if (!manual) {
-      const last = Number(sessionStorage.getItem("met-auto-redirect") || 0);
-      if (Date.now() - last > 10 * 60 * 1000) {
-        sessionStorage.setItem("met-auto-redirect", String(Date.now()));
-        setStatus("Redirecting to Google sign-in…");
-        startRedirectAuth();
-        return;
-      }
+  }
+  if (!manual) {
+    const last = Number(sessionStorage.getItem("met-auto-redirect") || 0);
+    if (Date.now() - last > 10 * 60 * 1000) {
+      sessionStorage.setItem("met-auto-redirect", String(Date.now()));
+      setStatus("Redirecting to Google sign-in…");
+      startRedirectAuth();
+      return;
     }
   }
   $("#demo-btn").onclick = startDemo;
-  $("#signin-btn").onclick = async () => {
-    $("#signin-error").textContent = "";
-    try {
-      await initTokenClient();
-      await getToken(true);
-      mode = "drive";
-      await loadFromDrive();
-    } catch (err) {
-      if (/popup/i.test(err.message)) {
-        // Webview blocks popups (Muse app): use full-page redirect instead.
-        setStatus("Redirecting to Google sign-in…");
-        startRedirectAuth();
-        return;
-      }
-      $("#signin-error").textContent = err.message;
-      setStatus("Sign-in failed");
-    }
+  $("#signin-btn").onclick = () => {
+    setStatus("Redirecting to Google sign-in…");
+    startRedirectAuth();
   };
 })();
