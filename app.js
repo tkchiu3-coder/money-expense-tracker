@@ -189,6 +189,37 @@ function silentToken() {
   });
 }
 
+/* Full-page redirect sign-in for webviews that block popups
+   (e.g. inside the Muse app: popup_failed_to_open). */
+function startRedirectAuth() {
+  const params = new URLSearchParams({
+    client_id: CONFIG.GOOGLE_CLIENT_ID,
+    redirect_uri: location.origin + location.pathname,
+    response_type: "token",
+    scope: "https://www.googleapis.com/auth/drive.file",
+    include_granted_scopes: "true",
+    state: "met-signin"
+  });
+  location.href = "https://accounts.google.com/o/oauth2/v2/auth?" + params;
+}
+
+/* Pick up the access token Google returns in the URL fragment. */
+function handleRedirectToken() {
+  if (!location.hash || location.hash.length < 2) return false;
+  const params = new URLSearchParams(location.hash.slice(1));
+  const token = params.get("access_token");
+  if (!token || params.get("state") !== "met-signin") return false;
+  accessToken = token;
+  tokenExpiry = Date.now() + (Number(params.get("expires_in")) || 3600) * 1000;
+  try {
+    sessionStorage.setItem(SS_TOKEN,
+      JSON.stringify({token: accessToken, expiry: tokenExpiry}));
+    localStorage.setItem(LS_SIGNED_IN, "1");
+  } catch (e) { /* ignore */ }
+  history.replaceState(null, "", location.pathname + location.search);
+  return true;
+}
+
 async function driveFetch(url, options = {}, retry = true) {
   const token = await getToken(false);
   const resp = await fetch(url, {
@@ -1283,8 +1314,9 @@ $("#conflict-dismiss").onclick = hideConflict;
   if (DEMO) { startDemo(); return; }
   $("#signin-screen").hidden = false;
   setStatus("Not signed in");
-  // Auto-restore after a refresh: saved token first, then silent re-auth.
-  if (restoreToken() || localStorage.getItem(LS_SIGNED_IN)) {
+  // Auto-restore after a refresh: redirect token, saved token, silent re-auth.
+  if (handleRedirectToken() || restoreToken() ||
+      localStorage.getItem(LS_SIGNED_IN)) {
     try {
       setStatus("Restoring sign-in…");
       if (!accessToken) { await initTokenClient(); await silentToken(); }
@@ -1304,6 +1336,12 @@ $("#conflict-dismiss").onclick = hideConflict;
       mode = "drive";
       await loadFromDrive();
     } catch (err) {
+      if (/popup/i.test(err.message)) {
+        // Webview blocks popups (Muse app): use full-page redirect instead.
+        setStatus("Redirecting to Google sign-in…");
+        startRedirectAuth();
+        return;
+      }
       $("#signin-error").textContent = err.message;
       setStatus("Sign-in failed");
     }
