@@ -1025,6 +1025,8 @@ function renderOverview() {
    be edited (click) or deleted (swipe). Archived expand/collapse
    still works. Accounts/Register behavior is unaffected. */
 let overviewProtected = true;
+/* Accounts view: Z-prefixed (archived) accounts hidden until toggled on. */
+let accountsShowArchived = false;
 function swipeWrap(inner, clickAction, deleteAction, id, label, grid,
     noDelete) {
   return `<div class="swipe-wrap${grid ? " grid" : ""}" tabindex="0"
@@ -1097,22 +1099,34 @@ function renderAccounts() {
     ? `<p class="error">Missing exchange rate for
       ${totals.missingCurrencies.map(esc).join(", ")} — totals exclude those accounts.
       Add rates in Settings.</p>` : "";
-  // Grouped Cash / Bank / Credit, each with Begin/End subtotals in base
-  // currency; Begin and End are two aligned columns throughout.
+  // Grouped Cash / Bank / Credit headings only (no group subtotals);
+  // Begin and End are two aligned columns throughout. Z-prefixed
+  // (archived) accounts are hidden unless the toggle is on.
+  const isArchived = (a) => /^z/i.test(a.name.trim());
+  const archivedCount = state.accounts.filter(isArchived).length;
+  const toggleHost = $("#accounts-archived-toggle");
+  if (toggleHost) toggleHost.innerHTML = archivedCount ? `
+    <label class="switch-label"
+      title="Show archived accounts (names starting with Z)">
+      <span>Archived (Z) (${archivedCount})</span>
+      <span class="switch"><input type="checkbox" id="accounts-archived"
+        ${accountsShowArchived ? "checked" : ""}>
+      <span class="slider"></span></span>
+    </label>` : "";
   const groups = [["cash", "Cash"], ["bank", "Bank"], ["credit", "Credit"]];
   const knownTypes = new Set(groups.map(([t]) => t));
   const otherAccounts = state.accounts.filter((a) => !knownTypes.has(a.type));
   if (otherAccounts.length) groups.push(["other", "Other"]);
   const groupHtml = groups.map(([type, label]) => {
-    const accounts = type === "other" ? otherAccounts
+    const all = type === "other" ? otherAccounts
       : state.accounts.filter((a) => a.type === type);
+    const accounts = accountsShowArchived ? all
+      : all.filter((a) => !isArchived(a));
     if (!accounts.length) return "";
-    const sub = monthBalanceTotals(accounts, state.months, mk,
-      state.baseCurrency, rateToBase);
     return `<div class="account-group-head account-grid-row">
         <div class="day-title">${label} <span class="meta">(${accounts.length})</span></div>
-        <div class="amount ${sub.beginBaseCents < 0 ? "neg" : ""}">${fmt(sub.beginBaseCents)}</div>
-        <div class="amount ${sub.endBaseCents < 0 ? "neg" : ""}">${fmt(sub.endBaseCents)}</div>
+        <div class="amount"></div>
+        <div class="amount"></div>
       </div>` +
       accounts.map((a) => accountMonthRow(a, mk, isCurrent)).join("");
   }).join("");
@@ -2609,6 +2623,9 @@ document.addEventListener("change", (e) => {
   if (e.target.id === "overview-protected") {
     overviewProtected = e.target.checked;
     renderOverview();
+  } else if (e.target.id === "accounts-archived") {
+    accountsShowArchived = e.target.checked;
+    renderAccounts();
   }
 });
 let suppressSwipeClickUntil = 0;
