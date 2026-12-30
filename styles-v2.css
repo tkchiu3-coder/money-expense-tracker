@@ -802,3 +802,71 @@ body:has(#app[hidden]) .v2-more-backdrop { display: none; }
     border-radius: 9px; font-size: .85rem; }
   .v2-acct-name { gap: .4rem; }
 }
+
+/* ---------- Account group separation (Cash / Credit / Bank) ----------
+   Each group is a clearly bounded section: tinted header band (not
+   a white card like the accounts), per-type accent (cash green /
+   credit rose / bank indigo), and a larger gap between groups.
+   Overview wraps the group in .v2-acct-group (tinted section, white
+   account cards inside); Accounts keeps .v2-group-card but bands
+   its header and adds an accent top edge. Order, subtotals, counts,
+   archived/protected behaviour and Begin/End columns unchanged. */
+.v2-group-cash   { --group-accent: #16a34a; --group-band: #dcfce7;
+  --group-band-text: #14532d; --group-section: #f0fdf4; }
+.v2-group-credit { --group-accent: #e11d48; --group-band: #ffe4e6;
+  --group-band-text: #881337; --group-section: #fff1f2; }
+.v2-group-bank   { --group-accent: #4f46e5; --group-band: #e0e7ff;
+  --group-band-text: #312e81; --group-section: #eef2ff; }
+.v2-group-other  { --group-accent: var(--muted); --group-band: var(--surface-2);
+  --group-band-text: var(--text); --group-section: var(--surface-2); }
+:root[data-theme="dark"] .v2-group-cash {
+  --group-accent: #4ade80; --group-band: #14351f;
+  --group-band-text: #bbf7d0; --group-section: #0e2016; }
+:root[data-theme="dark"] .v2-group-credit {
+  --group-accent: #fb7185; --group-band: #3d1524;
+  --group-band-text: #fecdd3; --group-section: #26101a; }
+:root[data-theme="dark"] .v2-group-bank {
+  --group-accent: #818cf8; --group-band: #252a52;
+  --group-band-text: #c7d2fe; --group-section: #161a36; }
+
+/* Overview section */
+.v2-acct-group {
+  background: var(--group-section);
+  border: 1px solid var(--group-band);
+  border-top: 4px solid var(--group-accent);
+  border-radius: 20px; padding: .65rem .65rem .1rem;
+  margin: 0 0 1.6rem;
+}
+.v2-acct-group:last-child { margin-bottom: .5rem; }
+.v2-group-band {
+  display: flex; align-items: baseline; gap: .75rem;
+  background: var(--group-band); color: var(--group-band-text);
+  border-left: 5px solid var(--group-accent);
+  border-radius: 12px; padding: .7rem .85rem; margin-bottom: .65rem;
+}
+.v2-group-band .grow { flex: 1; min-width: 0; }
+.v2-group-band .day-title {
+  font-weight: 800; font-size: 1.02rem; letter-spacing: .04em;
+  text-transform: uppercase;
+}
+.v2-group-band .meta { color: inherit; opacity: .78; font-size: .85rem; }
+.v2-group-band .amount { font-weight: 800; white-space: nowrap; }
+.v2-acct-group .archived-toggle { border-bottom-color: var(--group-band); }
+
+/* Accounts group card */
+.v2-group-card {
+  border-top: 4px solid var(--group-accent, var(--border-strong));
+  margin-bottom: 1.6rem;
+}
+.v2-group-card:last-child { margin-bottom: .5rem; }
+.v2-group-card .account-group-head {
+  background: var(--group-band); color: var(--group-band-text);
+  border-left: 5px solid var(--group-accent);
+  border-bottom: none; border-radius: 12px;
+  padding: .65rem .7rem; margin: .2rem 0 .45rem;
+}
+.v2-group-card .account-group-head .day-title {
+  font-weight: 800; font-size: 1rem; letter-spacing: .04em;
+  text-transform: uppercase;
+}
+.v2-group-card .account-group-head .meta { color: inherit; opacity: .78; }

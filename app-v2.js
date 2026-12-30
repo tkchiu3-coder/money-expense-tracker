@@ -1199,7 +1199,11 @@ function overviewAccountsHtml() {
       const base = toBaseCents(a.balanceCents, a.currency);
       return base === null ? sum : sum + base;
     }, 0);
-    html += `<div class="row account-group-head">
+    /* Each group is its own tinted section (v2-group-<type> sets the
+       accent/band colours in CSS) so Cash / Credit / Bank read as
+       clearly separated blocks, not one continuous card list. */
+    html += `<section class="v2-acct-group v2-group-${type}">
+      <div class="v2-group-band">
       <div class="grow"><span class="day-title">${label}</span>
       <span class="meta">(${inGroup.length})</span></div>
       <div class="amount ${subtotal < 0 ? "neg" : ""}">${fmt(subtotal)}</div>
@@ -1213,6 +1217,7 @@ function overviewAccountsHtml() {
         Archived (${archived.length})</button>`;
       if (expanded) html += archived.map(accountRow).join("");
     }
+    html += "</section>";
   }
   return html;
 }
@@ -1419,7 +1424,7 @@ function renderAccounts() {
     const accounts = accountsShowArchived ? all
       : all.filter((a) => !isArchived(a));
     if (!accounts.length) return "";
-    return `<div class="v2-group-card"><div class="account-group-head account-grid-row">
+    return `<div class="v2-group-card v2-group-${type}"><div class="account-group-head account-grid-row">
         <div class="day-title">${label} <span class="meta">(${accounts.length})</span></div>
         <div class="amount"></div>
         <div class="amount"></div>
@@ -1434,8 +1439,8 @@ function renderAccounts() {
   /* Header goes inside the first group card so its Begin/End columns
      share the card padding and stay aligned with the rows. */
   if (headerHtml && groupCards.length) {
-    groupCards[0] = groupCards[0].replace('<div class="v2-group-card">',
-      '<div class="v2-group-card">' + headerHtml);
+    groupCards[0] = groupCards[0].replace(
+      /^<div class="v2-group-card[^"]*">/, (m) => m + headerHtml);
   }
   $("#account-list").innerHTML = totalsHtml + heroHtml +
     (groupCards.join("") ||
