@@ -462,6 +462,9 @@ dialog h2, #form-title { margin-top: 0; }
 .toolbar.acct-row { margin: .5rem 0; }
 #tab-accounts .acct-row:first-child { margin-top: .75rem; }
 .toolbar.acct-actions { flex-wrap: nowrap; }
+/* Summary directly under the month row in both views. */
+#tx-summary .v2-summary { margin: .5rem 0 1rem; }
+#accounts-summary .v2-hero { margin: .5rem 0 1rem; }
 #accounts-archived-toggle { min-width: 0; }
 #accounts-archived-toggle .switch { flex: none; }
 #add-account-btn {

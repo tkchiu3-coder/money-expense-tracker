@@ -1569,9 +1569,12 @@ function renderAccounts() {
     groupCards[0] = groupCards[0].replace(
       /^<div class="v2-group-card[^"]*">/, (m) => m + headerHtml);
   }
-  $("#account-list").innerHTML = totalsHtml + heroHtml +
-    (groupCards.join("") ||
-      headerHtml + '<p class="empty">No accounts yet.</p>');
+  /* Summary hero sits right under the month row (static
+     #accounts-summary in index.html), above Archived/Add + groups. */
+  $("#accounts-summary").innerHTML = totalsHtml + heroHtml;
+  $("#account-list").innerHTML =
+    groupCards.join("") ||
+      headerHtml + '<p class="empty">No accounts yet.</p>';
 }
 
 /* perspectiveId (Account Register): show the row from that account's
@@ -1722,6 +1725,7 @@ function renderTransactions() {
   const catFilter = $("#category-filter").value;
   const txs = loadedTx(txMonth);
   if (txs === null) {
+    $("#tx-summary").innerHTML = "";
     $("#tx-list").innerHTML = '<p class="empty">Loading ' + esc(txMonth) + '…</p>';
     loadMonth(txMonth).then(renderTransactions)
       .catch((e) => { $("#tx-list").innerHTML =
@@ -1765,8 +1769,8 @@ function renderTransactions() {
             }</span>Total Outflow</div>
           <div class="v2-summary-value">−${fmt(outflow)}</div></div>
       </div>
-    </div>
-    <div class="v2-chips" role="group" aria-label="Filter by type">
+    </div>`;
+    const chipsHtml = `<div class="v2-chips" role="group" aria-label="Filter by type">
       ${[["all", "All"], ["income", "Income"], ["expense", "Expenses"]]
         .map(([value, label]) => `<button class="v2-chip${
           v2KindFilter === value ? " active" : ""}" type="button"
@@ -1774,12 +1778,15 @@ function renderTransactions() {
           aria-pressed="${v2KindFilter === value}">${label}</button>`)
         .join("")}
     </div>`;
+    /* Summary right under the month row (#tx-summary), then the
+       category/Add and filter/search rows, then chips + list. */
+    $("#tx-summary").innerHTML = summaryHtml;
     $("#tx-list").innerHTML = (awaiting
       ? '<p class="error">' + esc(txMonth) + " was repaired and is " +
         "awaiting refill: totals/balances are preserved (" +
         monthAggregate(txMonth).count + " transaction(s) in the index), " +
         'but the records are not in this file yet. Tell Muse "refill".</p>'
-      : "") + summaryHtml + (groupTransactionsByDay(visibleRows, txBaseCents)
+      : "") + chipsHtml + (groupTransactionsByDay(visibleRows, txBaseCents)
         .map((g) => '<div class="v2-day-card">' + dayGroupHeader(g) +
           g.rows.map(txRow).join("") + "</div>")
         .join("") ||
