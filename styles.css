@@ -31,11 +31,19 @@ header h1 { font-size: 1.35rem; margin: 0; }
    two 40px buttons + gaps fits the 358px content column); the
    sync status wraps to its own line on phones. */
 .header-controls { margin-left: auto; display: flex; gap: .4rem; flex: none; }
+/* Header icons are inline SVG (index.html): refresh / moon / sun.
+   Sun shows in dark mode, moon in light (data-theme on <html>). */
 .icon-btn {
   width: 40px; height: 40px; padding: 0; border-radius: 999px;
   display: inline-flex; align-items: center; justify-content: center;
-  font-size: 1.05rem; line-height: 1;
+  background: var(--card); color: var(--text);
+  border: 1px solid var(--border); cursor: pointer;
 }
+.icon-btn:hover { border-color: var(--accent); color: var(--accent); }
+.icon-btn .icon-svg { width: 20px; height: 20px; flex: none; }
+.icon-btn .icon-sun { display: none; }
+:root[data-theme="dark"] .icon-btn .icon-sun { display: block; }
+:root[data-theme="dark"] .icon-btn .icon-moon { display: none; }
 @media (max-width: 560px) {
   header { align-items: center; }
   .sync-status { order: 3; flex-basis: 100%; }

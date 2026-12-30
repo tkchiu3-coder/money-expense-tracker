@@ -91,11 +91,26 @@ header h1 { font-size: 1.35rem; font-weight: 750; letter-spacing: -.02em; margin
   margin-left: auto; display: flex; flex-wrap: wrap; gap: .4rem;
   justify-content: flex-end; flex: none;
 }
+/* Header icon buttons: indigo-tinted soft circles with inline SVG
+   stroke icons (refresh / moon / sun in index.html), matching the
+   pill chips and icon chips elsewhere in v2. Sun shows in dark
+   mode, moon in light (data-theme on <html>). */
 .icon-btn {
   width: 40px; height: 40px; padding: 0; border-radius: 999px;
   display: inline-flex; align-items: center; justify-content: center;
-  font-size: 1.05rem; line-height: 1; box-shadow: var(--shadow-sm);
+  background: var(--chip-default-bg); color: var(--chip-default-fg);
+  border: 1px solid transparent; box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition: background .15s ease, color .15s ease, transform .1s ease;
 }
+.icon-btn:hover { background: var(--accent-bg); color: #fff; }
+.icon-btn:active { transform: scale(.93); }
+.icon-btn .icon-svg { width: 20px; height: 20px; flex: none; }
+.icon-btn .icon-sun { display: none; }
+:root[data-theme="dark"] .icon-btn .icon-sun { display: block; }
+:root[data-theme="dark"] .icon-btn .icon-moon { display: none; }
+#force-reload-btn:hover .icon-svg { transform: rotate(40deg); }
+#force-reload-btn .icon-svg { transition: transform .25s ease; }
 #ui-switch-btn, #ui-switch-settings-btn {
   height: 40px; padding: 0 .85rem; border-radius: 999px;
   background: var(--card); color: var(--accent-strong);
@@ -639,23 +654,56 @@ dialog h2, #form-title { margin-top: 0; }
 
 /* Month summary card: title + inflow/outflow columns. At 390px
    each column is (358 - 36 padding - 16 gap) / 2 = 153px. */
+/* Transactions month summary: same indigo gradient hero language
+   as Overview/Accounts, glass sub-cards for inflow/outflow. */
 .v2-summary {
-  background: var(--card); border-radius: 20px; box-shadow: var(--shadow-sm);
-  padding: 1.15rem 1.2rem; margin: 1rem 0;
+  position: relative; overflow: hidden; color: #fff;
+  background: linear-gradient(135deg, #4338ca 0%, #4f46e5 48%, #7c3aed 100%);
+  border-radius: 20px; padding: 1.15rem 1.2rem; margin: 1rem 0;
+  box-shadow: 0 14px 34px rgba(79, 70, 229, .38);
 }
-.v2-summary-title { margin: 0 0 .8rem; font-size: 1.05rem; font-weight: 750; }
-.v2-summary-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
-.v2-summary-col { min-width: 0; }
-.v2-summary-col + .v2-summary-col {
-  border-left: 1px solid var(--border); padding-left: 1rem;
+.v2-summary::before, .v2-summary::after {
+  content: ""; position: absolute; border-radius: 50%;
+  background: rgba(255, 255, 255, .12); pointer-events: none;
+}
+.v2-summary::before { width: 200px; height: 200px; top: -110px; right: -50px; }
+.v2-summary::after { width: 120px; height: 120px; bottom: -70px; right: 80px;
+  background: rgba(255, 255, 255, .08); }
+.v2-summary > * { position: relative; z-index: 1; }
+.v2-summary-head {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .5rem;
+  font-size: 1.05rem; font-weight: 750; letter-spacing: -.01em;
+}
+.v2-summary-net {
+  margin-left: auto; display: inline-flex; align-items: center;
+  padding: .3rem .75rem; border-radius: 999px; font-size: .85rem;
+  font-weight: 700; font-variant-numeric: tabular-nums;
+}
+.v2-summary-net.pos { background: #bbf7d0; color: #14532d; }
+.v2-summary-net.neg { background: #fecaca; color: #7f1d1d; }
+.v2-summary-meta { color: rgba(255, 255, 255, .88); font-size: .85rem;
+  margin: .15rem 0 .85rem; }
+.v2-summary-cols { display: grid; grid-template-columns: 1fr 1fr; gap: .7rem; }
+.v2-summary-col {
+  min-width: 0; border-radius: 16px; padding: .8rem .9rem;
+  background: rgba(255, 255, 255, .10);
+  border: 1px solid rgba(255, 255, 255, .28);
 }
 .v2-summary-label {
-  color: var(--muted); font-size: .78rem; font-weight: 650;
+  display: flex; align-items: center; gap: .45rem;
+  color: #fff; font-size: .78rem; font-weight: 650;
   text-transform: uppercase; letter-spacing: .05em;
 }
+.v2-summary-chip {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; border-radius: 9px; flex: none;
+}
+.v2-summary-chip svg { width: 15px; height: 15px; }
+.v2-summary-chip.in { background: #bbf7d0; color: #14532d; }
+.v2-summary-chip.out { background: #fecaca; color: #7f1d1d; }
 .v2-summary-value {
-  font-size: 1.3rem; font-weight: 800; letter-spacing: -.01em;
-  margin-top: .2rem; overflow-wrap: anywhere;
+  color: #fff; font-size: clamp(1.05rem, 5vw, 1.3rem); font-weight: 800;
+  letter-spacing: -.01em; margin-top: .35rem; overflow-wrap: anywhere;
 }
 
 /* Filter chips */

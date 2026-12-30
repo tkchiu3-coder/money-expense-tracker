@@ -1700,16 +1700,25 @@ function renderTransactions() {
       .reduce((sum, t) => sum + Math.abs(txBaseCents(t)), 0);
     const visibleRows = v2KindFilter === "all" ? rows
       : rows.filter((t) => t.kind === v2KindFilter);
+    const net = inflow - outflow;
+    const arrowSvg = (points) => `<svg viewBox="0 0 24 24" fill="none"
+      stroke="currentColor" stroke-width="2.2" stroke-linecap="round"
+      stroke-linejoin="round" aria-hidden="true" focusable="false">${points}</svg>`;
     const summaryHtml = `<div class="v2-summary">
-      <div class="v2-card-head"><span>${esc(formatMonthLabel(txMonth))}</span>
-        <span class="meta">${rows.length} transaction(s)</span></div>
+      <div class="v2-summary-head"><span>${esc(formatMonthLabel(txMonth))}</span>
+        <span class="v2-summary-net ${net >= 0 ? "pos" : "neg"}">Net ${net >= 0 ? "+" : "−"}${fmt(Math.abs(net))}</span></div>
+      <div class="v2-summary-meta">${rows.length} transaction(s)</div>
       <div class="v2-summary-cols">
         <div class="v2-summary-col">
-          <div class="v2-summary-label">Total Inflow</div>
-          <div class="v2-summary-value pos">+${fmt(inflow)}</div></div>
+          <div class="v2-summary-label"><span class="v2-summary-chip in">${
+            arrowSvg('<line x1="17" y1="7" x2="7" y2="17"/><polyline points="16 17 7 17 7 8"/>')
+            }</span>Total Inflow</div>
+          <div class="v2-summary-value">+${fmt(inflow)}</div></div>
         <div class="v2-summary-col">
-          <div class="v2-summary-label">Total Outflow</div>
-          <div class="v2-summary-value neg">−${fmt(outflow)}</div></div>
+          <div class="v2-summary-label"><span class="v2-summary-chip out">${
+            arrowSvg('<line x1="7" y1="17" x2="17" y2="7"/><polyline points="8 7 17 7 17 16"/>')
+            }</span>Total Outflow</div>
+          <div class="v2-summary-value">−${fmt(outflow)}</div></div>
       </div>
     </div>
     <div class="v2-chips" role="group" aria-label="Filter by type">
@@ -3411,7 +3420,8 @@ function applyTheme(theme, persist) {
   if (meta) meta.content = theme === "dark" ? "#13131d" : "#f4f4f8";
   const btn = $("#theme-toggle-btn");
   const dark = theme === "dark";
-  btn.textContent = dark ? "☀️" : "🌙";
+  /* Icon is inline SVG in index.html; CSS shows sun in dark mode,
+     moon in light mode (data-theme on <html>). */
   btn.title = dark ? "Switch to day mode" : "Switch to night mode";
   btn.setAttribute("aria-label", btn.title);
   btn.setAttribute("aria-pressed", String(dark));

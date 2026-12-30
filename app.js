@@ -2813,7 +2813,8 @@ function applyTheme(theme, persist) {
   if (meta) meta.content = theme === "dark" ? "#121417" : "#f6f7f9";
   const btn = $("#theme-toggle-btn");
   const dark = theme === "dark";
-  btn.textContent = dark ? "☀️" : "🌙";
+  /* Icon is inline SVG in index.html; CSS shows sun in dark mode,
+     moon in light mode (data-theme on <html>). */
   btn.title = dark ? "Switch to day mode" : "Switch to night mode";
   btn.setAttribute("aria-label", btn.title);
   btn.setAttribute("aria-pressed", String(dark));
