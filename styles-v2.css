@@ -375,16 +375,24 @@ dialog h2, #form-title { margin-top: 0; }
 .swipe-wrap.grid { border-radius: 0; margin-bottom: 0; }
 .swipe-wrap:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .swipe-bg {
-  position: absolute; inset: 0;
+  position: absolute; inset: 0; z-index: 0;
   background: linear-gradient(90deg, #dc2626, #b91c1c);
   color: #fff; display: flex; align-items: center;
   justify-content: flex-end; padding-right: 1.2rem; font-weight: 700;
 }
 .swipe-wrap.swipe-armed .swipe-bg { background: #991b1b; }
-.swipe-inner { position: relative; transition: transform .2s ease; }
+/* INVARIANT: .swipe-inner must stay OPAQUE (card background) and
+   stacked above .swipe-bg, so the red Delete layer is revealed
+   only while swiping left. Flat rows inside v2 cards must never
+   use background:transparent here — that let the red layer show
+   through at rest (2026-12-30 screenshot bug). */
+.swipe-wrap > .swipe-inner {
+  position: relative; z-index: 1; background: var(--card);
+  transition: transform .2s ease;
+}
 .swipe-inner.swiping { transition: none; }
 .swipe-wrap .row { margin-bottom: 0; }
-.swipe-wrap .account-grid-row { background: var(--bg); }
+.swipe-wrap .account-grid-row { background: var(--card); }
 
 /* ---------- Protected-mode / archived switch (46x26) ---------- */
 .switch-label {
@@ -611,7 +619,9 @@ dialog h2, #form-title { margin-top: 0; }
   padding: .65rem .45rem .5rem; border-bottom: 1px solid var(--border);
 }
 .v2-day-card .row, .v2-group-card .row {
-  background: transparent; box-shadow: none; border-radius: 0;
+  /* Opaque card colour (= card bg, flat look) — never transparent:
+     swipe rows would show the red Delete layer through at rest. */
+  background: var(--card); box-shadow: none; border-radius: 0;
   margin: 0; padding: .7rem .45rem;
 }
 .v2-day-card .swipe-wrap, .v2-group-card .swipe-wrap {
@@ -783,7 +793,7 @@ body:has(#app[hidden]) .v2-more-backdrop { display: none; }
 .v2-card .swipe-wrap { margin: 0; border-radius: 0;
   border-bottom: 1px solid var(--border); }
 .v2-card .swipe-wrap:last-child { border-bottom: none; }
-.v2-card .row { background: transparent; box-shadow: none;
+.v2-card .row { background: var(--card); box-shadow: none;
   border-radius: 0; margin: 0; padding: .7rem .2rem; }
 @media (max-width: 700px) {
   /* Chip + name in the ~93px title column: smaller chip so names
