@@ -1739,13 +1739,37 @@ function renderCashFlow() {
         <div class="sub">${account ? esc(account.name) + " · " + esc(currency)
           : "All Accounts · net position in " + esc(currency)}</div></div>
       <div class="card"><div class="label">Range</div>
-        <div class="value" style="font-size:1.05rem">${fmt(minP.cents, currency)} … ${fmt(maxP.cents, currency)}</div>
+        <div class="value value-range"><span>${fmt(minP.cents, currency)}</span> …
+          <span>${fmt(maxP.cents, currency)}</span></div>
         <div class="sub">low ${esc(minP.label)} · high ${esc(maxP.label)}</div></div>
     </div>
     ${missingCurrencies.length ? `<p class="error">Missing exchange rate for
       ${missingCurrencies.map(esc).join(", ")} — those accounts are excluded.
       Add rates in Settings.</p>` : ""}`;
   $("#cf-chart").innerHTML = cashFlowSvg(points, currency);
+  wireCashFlowChart(points, currency);
+}
+
+/* Selected-point state: survives re-renders of the same
+   account/range (renderAll re-runs renderCashFlow), cleared when
+   account or range changes. */
+let cfSelectedIdx = null, cfChartKey = "";
+/* Pure helpers (unit-tested): nearest point index for an x in
+   viewBox units, and tooltip top-left clamped inside the chart
+   wrap, flipping below the point when there is no room above. */
+function cfNearestIndex(xs, x) {
+  let best = 0, bestD = Infinity;
+  for (let i = 0; i < xs.length; i++) {
+    const d = Math.abs(xs[i] - x);
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  return best;
+}
+function cfTooltipPos(px, py, wrapW, wrapH, tipW, tipH) {
+  const left = Math.max(4, Math.min(px - tipW / 2, wrapW - tipW - 4));
+  let top = py - tipH - 14;
+  if (top < 4) top = Math.min(py + 16, Math.max(4, wrapH - tipH - 4));
+  return {left, top};
 }
 
 function cashFlowSvg(points, currency) {
@@ -1759,6 +1783,9 @@ function cashFlowSvg(points, currency) {
     : i / (points.length - 1) * iw);
   const y = (cents) => T + (hi - cents) / (hi - lo) * ih;
   const y0 = y(0);
+  // Stash viewBox coordinates for the pointer/keyboard handlers.
+  cfChartGeom = {W, H, T, ih,
+    xs: points.map((p, i) => x(i)), ys: points.map((p) => y(p.cents))};
   // Axis unit: thousand when amounts are large (Palm-style).
   const maxAbsDollars = Math.max(Math.abs(lo), Math.abs(hi)) / 100;
   const inThousands = maxAbsDollars >= 10000;
@@ -1784,17 +1811,23 @@ function cashFlowSvg(points, currency) {
   const nLabels = Math.min(6, points.length);
   for (let i = 0; i < nLabels; i++)
     labelIdx.add(Math.round(i * (points.length - 1) / Math.max(1, nLabels - 1)));
-  const xLabels = [...labelIdx].map((i) =>
-    `<text x="${x(i)}" y="${H - 14}" text-anchor="middle" class="cf-axis">${
-      esc(formatMonthLabel(points[i].mk))}</text>`).join("");
-  const dots = points.map((p, i) =>
-    `<circle cx="${x(i).toFixed(1)}" cy="${y(p.cents).toFixed(1)}" r="7"
-       class="cf-dot"><title>${esc(p.label)}: ${esc(fmt(p.cents, currency))}</title></circle>`).join("");
+  // First label start-anchored, last end-anchored so neither is
+  // clipped at the chart edge (rightmost read "Dec 20…" on iPad).
+  const sortedLabels = [...labelIdx].sort((a, b) => a - b);
+  const xLabels = sortedLabels.map((i, k) => {
+    const anchor = k === 0 ? "start"
+      : k === sortedLabels.length - 1 ? "end" : "middle";
+    const lx = k === 0 ? Math.max(x(i), L)
+      : k === sortedLabels.length - 1 ? Math.min(x(i), W - R) : x(i);
+    return `<text x="${lx}" y="${H - 14}" text-anchor="${anchor}" class="cf-axis">${
+      esc(formatMonthLabel(points[i].mk))}</text>`;
+  }).join("");
   return `<p class="hint">Cumulative balance · Unit: ${
       inThousands ? "thousand (" + esc(currency) + ")" : esc(currency)}
-      · tap/hover a point for its month and balance</p>
-    <svg viewBox="0 0 ${W} ${H}" class="cf-svg" role="img"
-      aria-label="Cash flow cumulative balance chart">
+      · tap or drag on the chart for a month and its balance</p>
+    <div class="cf-chart-wrap">
+    <svg viewBox="0 0 ${W} ${H}" class="cf-svg" tabindex="0" role="img"
+      aria-label="Cash flow cumulative balance chart. Tap, drag, or use arrow keys to inspect a month.">
       <defs><clipPath id="cf-below-zero">
         <rect x="${L}" y="${y0}" width="${iw}" height="${Math.max(0, T + ih - y0)}"/>
       </clipPath></defs>
@@ -1803,8 +1836,84 @@ function cashFlowSvg(points, currency) {
       <path d="${area}" class="cf-area-neg" clip-path="url(#cf-below-zero)"/>
       <path d="${line}" class="cf-line"/>
       <line x1="${L}" x2="${W - R}" y1="${y0}" y2="${y0}" class="cf-zero"/>
-      ${dots}${xLabels}
-    </svg>`;
+      <line class="cf-guide" y1="${T}" y2="${T + ih}" hidden/>
+      <circle class="cf-selected" r="6" hidden/>
+      ${xLabels}
+    </svg>
+    <div class="cf-tooltip" role="status" aria-live="polite" hidden></div>
+    </div>`;
+}
+let cfChartGeom = null;
+
+/* Tap/drag/hover/keyboard point inspection. The old chart only
+   had an SVG <title> on transparent dots plus a :hover fill:
+   iOS Safari shows the hover dot on tap but never the title, so
+   no value appeared. Now Pointer Events (touch/mouse/pen) select
+   the nearest month and a persistent HTML label shows month +
+   exact balance, clamped inside the chart. touch-action:pan-y
+   (CSS) keeps vertical page scroll; horizontal drags scrub.
+   View-swipe already excludes #cf-chart/svg starts. */
+function wireCashFlowChart(points, currency) {
+  const wrap = document.querySelector("#cf-chart .cf-chart-wrap");
+  if (!wrap || !cfChartGeom || !points.length) return;
+  const svg = wrap.querySelector(".cf-svg");
+  const tip = wrap.querySelector(".cf-tooltip");
+  const guide = svg.querySelector(".cf-guide");
+  const dot = svg.querySelector(".cf-selected");
+  const geom = cfChartGeom;
+  const key = cfAccountId + "|" + cfFrom + "|" + cfTo;
+  if (key !== cfChartKey) { cfChartKey = key; cfSelectedIdx = null; }
+  function show(i) {
+    i = Math.max(0, Math.min(points.length - 1, i));
+    cfSelectedIdx = i;
+    const p = points[i];
+    guide.removeAttribute("hidden");
+    guide.setAttribute("x1", geom.xs[i]);
+    guide.setAttribute("x2", geom.xs[i]);
+    dot.removeAttribute("hidden");
+    dot.setAttribute("cx", geom.xs[i]);
+    dot.setAttribute("cy", geom.ys[i]);
+    tip.textContent = p.label + " · " + fmt(p.cents, currency);
+    tip.hidden = false;
+    const rect = svg.getBoundingClientRect();
+    const px = geom.xs[i] / geom.W * rect.width;
+    const py = geom.ys[i] / geom.H * rect.height;
+    const pos = cfTooltipPos(px, py, rect.width, rect.height,
+      tip.offsetWidth, tip.offsetHeight);
+    tip.style.left = pos.left + "px";
+    tip.style.top = pos.top + "px";
+  }
+  function selectAt(clientX) {
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return;
+    const vx = (clientX - rect.left) / rect.width * geom.W;
+    show(cfNearestIndex(geom.xs, vx));
+  }
+  let dragging = false;
+  svg.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    dragging = true;
+    try { svg.setPointerCapture(e.pointerId); } catch (_) {}
+    selectAt(e.clientX);
+  });
+  svg.addEventListener("pointermove", (e) => {
+    if (dragging || e.pointerType === "mouse") selectAt(e.clientX);
+  });
+  const endDrag = () => { dragging = false; };
+  svg.addEventListener("pointerup", endDrag);
+  svg.addEventListener("pointercancel", endDrag);
+  svg.addEventListener("keydown", (e) => {
+    const cur = cfSelectedIdx === null ? points.length - 1 : cfSelectedIdx;
+    let next = null;
+    if (e.key === "ArrowLeft") next = cur - 1;
+    else if (e.key === "ArrowRight") next = cur + 1;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = points.length - 1;
+    if (next !== null) { e.preventDefault(); show(next); }
+  });
+  // Restore the selection across same-range re-renders.
+  if (cfSelectedIdx !== null && cfSelectedIdx < points.length)
+    show(cfSelectedIdx);
 }
 
 function recurringOccurrences(item, fromISO, toISO) {

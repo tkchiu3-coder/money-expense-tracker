@@ -103,7 +103,12 @@ body.view-swiping { user-select: none; -webkit-user-select: none; }
   border-radius: 12px; padding: 1rem;
 }
 .card .label { color: var(--muted); font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; }
-.card .value { font-size: 1.5rem; font-weight: 650; margin-top: .25rem; }
+.card .value {
+  font-size: clamp(1rem, 2.4vw, 1.5rem); font-weight: 650;
+  margin-top: .25rem; white-space: nowrap;
+}
+.card .value-range { font-size: clamp(.92rem, 2.1vw, 1.15rem); white-space: normal; }
+.card .value-range span { white-space: nowrap; }
 .card .sub { color: var(--muted); font-size: .85rem; }
 .row {
   display: flex; align-items: center; gap: .75rem; background: var(--card);
@@ -190,7 +195,8 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 }
 .account-totals .day-title { font-weight: 700; }
 .account-totals .meta { color: var(--muted); font-size: .82rem; }
-.account-totals .day-totals { color: var(--muted); font-size: .92rem; white-space: nowrap; font-weight: 650; }
+.account-totals .day-totals { color: var(--muted); font-size: .92rem; white-space: normal; font-weight: 650; }
+.account-totals .day-totals span { white-space: nowrap; }
 .row .amount.begin-end { font-weight: 600; line-height: 1.35; }
 .row .amount.begin-end .meta { font-weight: 400; }
 /* Fixed column widths so header, group
@@ -212,7 +218,7 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 @media (max-width: 700px) {
   /* Shared fixed Begin/End widths so every row aligns (auto widths
      made each row ragged; 95px overflowed 7-figure balances).
-     112px fits HK$3,504,776.26 at the smaller amount font below. */
+     112px fits a seven-figure balance at the smaller amount font below. */
   .account-grid-row { grid-template-columns: minmax(0, 1fr) 112px 112px;
     gap: .45rem; }
   .account-grid-row .amount { font-size: .78rem; letter-spacing: -.02em; }
@@ -220,9 +226,12 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
     font-size: .92rem; white-space: normal; overflow-wrap: anywhere; }
 }
 
+.cf-chart-wrap { position: relative; }
 .cf-svg { width: 100%; height: auto; aspect-ratio: 820 / 380; display: block;
-  background: var(--card);
-  border: 1px solid var(--border); border-radius: 12px; }
+  background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+  touch-action: pan-y; cursor: crosshair;
+  -webkit-user-select: none; user-select: none;
+  -webkit-tap-highlight-color: transparent; }
 .cf-grid { stroke: var(--border); stroke-width: 1; }
 .cf-zero { stroke: var(--muted); stroke-width: 1.4; }
 .cf-area { fill: var(--accent); opacity: .28; }
@@ -230,8 +239,17 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 .cf-line { fill: none; stroke: var(--accent); stroke-width: 2.4;
   stroke-linejoin: round; stroke-linecap: round; }
 .cf-axis { fill: var(--muted); font-size: 13px; }
-.cf-dot { fill: transparent; cursor: pointer; }
-.cf-dot:hover { fill: var(--accent); }
+.cf-guide { stroke: var(--accent); stroke-width: 1.4; stroke-dasharray: 4 4; }
+.cf-selected { fill: var(--accent); stroke: var(--card); stroke-width: 2.4;
+  pointer-events: none; }
+.cf-tooltip {
+  position: absolute; z-index: 2; pointer-events: none;
+  background: var(--text); color: var(--bg);
+  font-size: .92rem; font-weight: 700; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  padding: .42rem .7rem; border-radius: 10px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .25);
+}
 
 .overview-accounts-head { border-bottom: none; padding-bottom: 0;
   flex-wrap: nowrap; align-items: center; }

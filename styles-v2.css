@@ -202,7 +202,12 @@ body.view-swiping { user-select: none; -webkit-user-select: none; }
   color: var(--muted); font-size: .78rem; font-weight: 650;
   text-transform: uppercase; letter-spacing: .05em;
 }
-.card .value { font-size: 1.5rem; font-weight: 750; letter-spacing: -.01em; margin-top: .25rem; }
+.card .value {
+  font-size: clamp(1.05rem, 2.6vw, 1.5rem); font-weight: 750;
+  letter-spacing: -.01em; margin-top: .25rem; white-space: nowrap;
+}
+.card .value-range { white-space: normal; }
+.card .value-range span { white-space: nowrap; }
 .card .sub { color: var(--muted); font-size: .85rem; }
 .row {
   display: flex; align-items: center; gap: .75rem; background: var(--card);
@@ -394,10 +399,29 @@ dialog h2, #form-title { margin-top: 0; }
 .register-title { margin: 0; font-size: 1.15rem; }
 
 /* ---------- Cash-flow chart ---------- */
+.cf-chart-wrap { position: relative; }
 .cf-svg {
   width: 100%; height: auto; aspect-ratio: 820 / 380; display: block;
   background: var(--card); border-radius: var(--radius);
   box-shadow: var(--shadow-sm);
+  /* Horizontal drag scrubs months; vertical drag still scrolls
+     the page. No text selection / callout while scrubbing. */
+  touch-action: pan-y; cursor: crosshair;
+  -webkit-user-select: none; user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.cf-guide { stroke: var(--accent); stroke-width: 1.4; stroke-dasharray: 4 4; }
+.cf-selected {
+  fill: var(--accent); stroke: var(--card); stroke-width: 2.4;
+  pointer-events: none;
+}
+.cf-tooltip {
+  position: absolute; z-index: 2; pointer-events: none;
+  background: var(--text); color: var(--bg);
+  font-size: .92rem; font-weight: 700; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  padding: .42rem .7rem; border-radius: 10px;
+  box-shadow: var(--shadow);
 }
 .cf-grid { stroke: var(--border); stroke-width: 1; }
 .cf-zero { stroke: var(--muted); stroke-width: 1.4; }
@@ -408,8 +432,6 @@ dialog h2, #form-title { margin-top: 0; }
   stroke-linejoin: round; stroke-linecap: round;
 }
 .cf-axis { fill: var(--muted); font-size: 13px; }
-.cf-dot { fill: transparent; cursor: pointer; }
-.cf-dot:hover { fill: var(--accent); }
 
 /* ---------- Swipe-left-to-delete rows ---------- */
 .swipe-wrap {
@@ -545,9 +567,9 @@ dialog h2, #form-title { margin-top: 0; }
   text-transform: uppercase; color: rgba(255, 255, 255, .88);
 }
 .v2-hero-value {
-  font-size: clamp(1.75rem, 7vw, 2.2rem); font-weight: 800;
+  font-size: clamp(1.45rem, 6vw, 2.2rem); font-weight: 800;
   letter-spacing: -.02em; line-height: 1.15; margin: .3rem 0 .55rem;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
 }
 .v2-hero .pos { color: #a7f3d0; }
 .v2-hero .neg { color: #fee2e2; }
@@ -717,6 +739,7 @@ dialog h2, #form-title { margin-top: 0; }
   margin-left: auto; display: inline-flex; align-items: center;
   padding: .3rem .75rem; border-radius: 999px; font-size: .85rem;
   font-weight: 700; font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .v2-summary-net.pos { background: #bbf7d0; color: #14532d; }
 .v2-summary-net.neg { background: #fecaca; color: #7f1d1d; }
@@ -741,8 +764,8 @@ dialog h2, #form-title { margin-top: 0; }
 .v2-summary-chip.in { background: #bbf7d0; color: #14532d; }
 .v2-summary-chip.out { background: #fecaca; color: #7f1d1d; }
 .v2-summary-value {
-  color: #fff; font-size: clamp(1.05rem, 5vw, 1.3rem); font-weight: 800;
-  letter-spacing: -.01em; margin-top: .35rem; overflow-wrap: anywhere;
+  color: #fff; font-size: clamp(.88rem, 3.6vw, 1.25rem); font-weight: 800;
+  letter-spacing: -.01em; margin-top: .35rem; white-space: nowrap;
 }
 
 /* Filter chips */
@@ -789,7 +812,7 @@ body:has(#app[hidden]) .v2-more-backdrop { display: none; }
 @media (max-width: 700px) {
   /* Shared fixed Begin/End widths so every row aligns (auto widths
      made each row ragged; 95px overflowed 7-figure balances).
-     112px fits HK$3,504,776.26 at the smaller amount font below. */
+     112px fits a seven-figure balance at the smaller amount font below. */
   .account-grid-row {
     grid-template-columns: minmax(0, 1fr) 112px 112px; gap: .45rem;
   }
@@ -1310,12 +1333,20 @@ button:not(.icon-btn):not(.v2-nav-btn):not(.v2-nav-add):not(.v2-quick-btn):not(.
   box-shadow: none;
 }
 .cards .card .label { color: rgba(255, 255, 255, .88); }
+/* Amounts never break inside the number (seven-figure values
+   wrapped mid-number at iPad width): nowrap plus a
+   viewport-scaled size that fits a quarter-width card. Range
+   holds two amounts; each span stays whole and the line may
+   break only at the ellipsis between them. */
 .cards .card .value {
-  color: #fff; font-size: clamp(1.05rem, 5vw, 1.3rem); font-weight: 800;
-  margin-top: .35rem; overflow-wrap: anywhere;
+  color: #fff; font-size: clamp(.92rem, 2.2vw, 1.2rem); font-weight: 800;
+  margin-top: .35rem; white-space: nowrap;
 }
-.cards .card .sub { color: rgba(255, 255, 255, .88); margin-top: .25rem;
-  overflow-wrap: anywhere; }
+.cards .card .value-range {
+  font-size: clamp(.85rem, 2vw, 1.05rem); white-space: normal;
+}
+.cards .card .value-range span { white-space: nowrap; }
+.cards .card .sub { color: rgba(255, 255, 255, .88); margin-top: .25rem; }
 .cards .pos { color: #a7f3d0; }
 .cards .neg { color: #fee2e2; }
 
@@ -1336,9 +1367,8 @@ button:not(.icon-btn):not(.v2-nav-btn):not(.v2-nav-add):not(.v2-quick-btn):not(.
 .account-totals > * { position: relative; z-index: 1; min-width: 0; }
 .account-totals .day-title { font-size: 1.05rem; overflow-wrap: anywhere; }
 .account-totals .meta { color: rgba(255, 255, 255, .88); }
-.account-totals .day-totals {
-  color: #fff; white-space: normal; overflow-wrap: anywhere;
-}
+.account-totals .day-totals { color: #fff; white-space: normal; }
+.account-totals .day-totals span { white-space: nowrap; }
 .account-totals .pos { color: #a7f3d0; }
 .account-totals .neg { color: #fee2e2; }
 
