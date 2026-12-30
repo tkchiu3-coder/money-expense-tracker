@@ -1170,3 +1170,67 @@ nav#tabs button { height: var(--control-h); min-height: var(--control-h);
    field) instead of wrapping. */
 .toolbar label:has(> button) { flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; }
 .toolbar label:has(> button) input[type="month"] { flex: 1 1 auto; min-width: 0; }
+
+/* ==================================================================
+   Vertical text centering (2026-12-30): heights aligned at 48px
+   but words sat at the top — padding-block 0 + line-height 1.25
+   leaves the text line at the top of the fixed-height box, and
+   iOS renders the date value against the top edge. Centre every
+   single-line control's text: inputs/selects get line-height =
+   content height (48 - 2x1px border); buttons/chips/tabs flex-
+   centre. No height/width changes.
+   ================================================================== */
+input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]),
+select {
+  line-height: calc(var(--control-h) - 2px);
+  padding-top: 0; padding-bottom: 0;
+  vertical-align: middle;
+}
+input::placeholder { line-height: calc(var(--control-h) - 2px); }
+/* iOS/WebKit date & month internals: fill the field, centre value. */
+input[type="date"]::-webkit-date-and-time-value,
+input[type="month"]::-webkit-date-and-time-value {
+  text-align: left; margin: 0;
+  line-height: calc(var(--control-h) - 2px);
+  min-height: calc(var(--control-h) - 2px);
+}
+input[type="date"]::-webkit-datetime-edit,
+input[type="month"]::-webkit-datetime-edit {
+  display: flex; align-items: center;
+  height: calc(var(--control-h) - 2px); padding: 0;
+}
+input[type="date"]::-webkit-datetime-edit-fields-wrapper,
+input[type="month"]::-webkit-datetime-edit-fields-wrapper {
+  display: flex; align-items: center; padding: 0;
+}
+input[type="date"]::-webkit-datetime-edit-text,
+input[type="date"]::-webkit-datetime-edit-month-field,
+input[type="date"]::-webkit-datetime-edit-day-field,
+input[type="date"]::-webkit-datetime-edit-year-field,
+input[type="month"]::-webkit-datetime-edit-text,
+input[type="month"]::-webkit-datetime-edit-month-field,
+input[type="month"]::-webkit-datetime-edit-year-field {
+  padding-top: 0; padding-bottom: 0; line-height: 1.25;
+}
+input[type="search"]::-webkit-search-cancel-button { align-self: center; }
+
+/* Buttons/chips/tabs/labels: flex-centre the text line. */
+button:not(.icon-btn):not(.v2-nav-btn):not(.v2-nav-add):not(.v2-quick-btn):not(.v2-card-link):not(.drag-handle):not(.archived-toggle):not(.v2-more-item),
+.file-btn, .v2-chip, nav#tabs button, .month-picker-month {
+  display: inline-flex; align-items: center; justify-content: center;
+  line-height: 1.2; padding-top: 0; padding-bottom: 0;
+}
+.archived-toggle, .v2-more-item {
+  display: flex; align-items: center;
+  line-height: 1.2; padding-top: 0; padding-bottom: 0;
+}
+.toolbar label, .switch-label {
+  display: inline-flex; align-items: center; line-height: 1.2;
+}
+.overview-accounts-head {
+  display: flex; align-items: center; line-height: 1.2;
+}
+.icon-btn, .toolbar label button, .month-picker-year-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  line-height: 1; padding-top: 0; padding-bottom: 0;
+}

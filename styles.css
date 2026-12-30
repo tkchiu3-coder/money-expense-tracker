@@ -349,3 +349,53 @@ button.small { padding-top: 0; padding-bottom: 0; }
 .toolbar label:has(> button) { flex: 1 1 auto; min-width: 0; flex-wrap: nowrap;
   display: inline-flex; align-items: center; gap: .35rem; }
 .toolbar label:has(> button) input[type="month"] { flex: 1 1 auto; min-width: 0; }
+
+/* Vertical text centering (2026-12-30): same fix as v2 — words
+   sat at the top of the 48px controls (padding-block 0 +
+   line-height 1.25; iOS date value against the top edge). */
+input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]),
+select {
+  line-height: calc(var(--control-h) - 2px);
+  padding-top: 0; padding-bottom: 0;
+  vertical-align: middle;
+}
+input::placeholder { line-height: calc(var(--control-h) - 2px); }
+input[type="date"]::-webkit-date-and-time-value,
+input[type="month"]::-webkit-date-and-time-value {
+  text-align: left; margin: 0;
+  line-height: calc(var(--control-h) - 2px);
+  min-height: calc(var(--control-h) - 2px);
+}
+input[type="date"]::-webkit-datetime-edit,
+input[type="month"]::-webkit-datetime-edit {
+  display: flex; align-items: center;
+  height: calc(var(--control-h) - 2px); padding: 0;
+}
+input[type="date"]::-webkit-datetime-edit-fields-wrapper,
+input[type="month"]::-webkit-datetime-edit-fields-wrapper {
+  display: flex; align-items: center; padding: 0;
+}
+input[type="date"]::-webkit-datetime-edit-text,
+input[type="date"]::-webkit-datetime-edit-month-field,
+input[type="date"]::-webkit-datetime-edit-day-field,
+input[type="date"]::-webkit-datetime-edit-year-field,
+input[type="month"]::-webkit-datetime-edit-text,
+input[type="month"]::-webkit-datetime-edit-month-field,
+input[type="month"]::-webkit-datetime-edit-year-field {
+  padding-top: 0; padding-bottom: 0; line-height: 1.25;
+}
+button:not(.icon-btn):not(.archived-toggle), .file-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  line-height: 1.2; padding-top: 0; padding-bottom: 0;
+}
+.archived-toggle {
+  display: flex; align-items: center;
+  line-height: 1.2; padding-top: 0; padding-bottom: 0;
+}
+.toolbar label, .switch-label {
+  display: inline-flex; align-items: center; line-height: 1.2;
+}
+.icon-btn, .toolbar label button {
+  display: inline-flex; align-items: center; justify-content: center;
+  line-height: 1; padding-top: 0; padding-bottom: 0;
+}
