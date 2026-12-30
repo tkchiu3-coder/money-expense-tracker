@@ -2033,6 +2033,42 @@ function recurringForm(existing) {
   });
 }
 
+/* Latest rate from XE (xe.com currency converter). The converter
+   page shows e.g. "1.00 GBP = 10.02292410 HKD" (mid-market rate).
+   Browsers usually cannot read xe.com cross-origin (CORS / bot
+   protection), so the button tries a direct fetch+parse first and,
+   on any failure, opens the XE converter for the pair in a new tab
+   for the rate to be copied in manually. No other rate source is
+   substituted. The form is never auto-saved. */
+function xeConverterUrl(from, to) {
+  if (!/^[A-Z]{3}$/.test(from) || !/^[A-Z]{3}$/.test(to)) return null;
+  return "https://www.xe.com/currencyconverter/convert/?Amount=1" +
+    "&From=" + from + "&To=" + to;
+}
+function parseXeRate(text, from, to) {
+  if (!text) return null;
+  const plain = String(text).replace(/<[^>]*>/g, " ")
+    .replace(/&nbsp;/gi, " ").replace(/\s+/g, " ");
+  const m = plain.match(new RegExp(
+    "1(?:\\.0+)?\\s*" + from + "\\s*=\\s*([0-9][0-9,]*\\.?[0-9]*)\\s*" + to));
+  if (!m) return null;
+  const rate = parseFloat(m[1].replace(/,/g, ""));
+  return rate > 0 ? rate : null;
+}
+async function fetchXeRate(from, to) {
+  const url = xeConverterUrl(from, to);
+  if (!url) throw new Error("Invalid currency code.");
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const resp = await fetch(url, {signal: ctrl.signal});
+    if (!resp.ok) throw new Error("XE returned " + resp.status);
+    const rate = parseXeRate(await resp.text(), from, to);
+    if (!rate) throw new Error("Rate not found on XE page.");
+    return rate;
+  } finally { clearTimeout(timer); }
+}
+
 function rateForm(existingRate) {
   openForm("Add / update exchange rate", [
     {name: "currency", label: "Foreign currency", type: "select",
@@ -2058,6 +2094,68 @@ function rateForm(existingRate) {
       id: nextId(state.exchangeRates), currency: d.currency,
       baseCurrency: state.baseCurrency, rate, asOfDate: d.asOfDate});
     persist();
+  }, (form) => {
+    // "Get latest from XE" beside the rate field.
+    const currencyEl = form.querySelector('[name="currency"]');
+    const rateEl = form.querySelector('[name="rate"]');
+    const dateEl = form.querySelector('[name="asOfDate"]');
+    const row = document.createElement("div");
+    row.className = "xe-row";
+    row.innerHTML = '<button type="button" id="xe-rate-btn">' +
+      "Get latest from XE</button>" +
+      '<span class="hint" id="xe-rate-msg" role="status"></span>';
+    rateEl.closest("label").after(row);
+    const btn = row.querySelector("#xe-rate-btn");
+    const msg = row.querySelector("#xe-rate-msg");
+    const refreshDisabled = () => {
+      const isBase = currencyEl.value === state.baseCurrency;
+      btn.disabled = isBase;
+      if (isBase) {
+        msg.textContent = state.baseCurrency +
+          " is the base currency; its rate is always 1.";
+      } else if (msg.dataset.state !== "done") msg.textContent = "";
+    };
+    currencyEl.addEventListener("change", () => {
+      delete msg.dataset.state; refreshDisabled();
+    });
+    refreshDisabled();
+    btn.onclick = async () => {
+      const from = currencyEl.value, to = state.baseCurrency;
+      const url = xeConverterUrl(from, to);
+      if (!url) { msg.textContent = "Invalid currency code."; return; }
+      // Pre-open a tab synchronously (popup blockers reject
+      // window.open after an async fetch); close it if the direct
+      // fetch works, otherwise point it at the XE converter.
+      let tab = null;
+      try { tab = window.open("about:blank", "_blank"); } catch (e) { /* ignore */ }
+      btn.disabled = true;
+      const label = btn.textContent;
+      btn.textContent = "Getting latest…";
+      msg.textContent = "";
+      try {
+        const rate = await fetchXeRate(from, to);
+        if (tab) tab.close();
+        rateEl.value = String(rate);
+        dateEl.value = todayISO();
+        msg.dataset.state = "done";
+        msg.textContent = "Latest XE mid-market rate filled " +
+          "(1 " + from + " = " + rate + " " + to +
+          "). Review, then Save.";
+      } catch (err) {
+        // XE blocks direct reading from this origin: open its
+        // converter for this pair and let the rate be copied in.
+        if (tab) { try { tab.location.href = url; } catch (e) { tab = null; } }
+        msg.innerHTML = "XE blocks direct reading here, so its " +
+          "converter was " + (tab ? "opened in a new tab" :
+            'blocked as a popup — <a href="' + url +
+            '" target="_blank" rel="noopener">open it here</a>') +
+          ": copy the \"1 " + from + " = … " + to +
+          "\" mid-market rate into the rate field.";
+      } finally {
+        btn.textContent = label;
+        refreshDisabled();
+      }
+    };
   });
 }
 

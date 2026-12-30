@@ -247,6 +247,12 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 #form-fields .form-row label[data-field="currency"] { flex: 0 1 120px; }
 #form-fields .form-row label[data-field="kind"] { flex: 0 1 130px; }
 #form-fields label[hidden] { display: none; }
+/* Exchange-rate form: "Get latest from XE" row under the rate field */
+.xe-row { display: flex; flex-wrap: wrap; align-items: center;
+  gap: .4rem .6rem; margin: -.35rem 0 .8rem; }
+.xe-row button { flex: none; }
+.xe-row .hint { flex: 1 1 180px; }
+button:disabled { opacity: .45; cursor: default; }
 
 /* Transactions header: compact paired rows.
    Row 2: category select + Add button. Row 3: account filter + search.
