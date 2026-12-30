@@ -1099,3 +1099,74 @@ dialog.month-picker { width: min(400px, 92vw); padding: 1.1rem; }
 .date-input-row { display: flex; gap: .5rem; align-items: stretch; margin-top: .35rem; }
 #form-fields .date-input-row input { flex: 1 1 auto; min-width: 0; margin-top: 0; }
 .date-input-row .today-btn { flex: none; align-self: center; }
+
+/* ==================================================================
+   Control-height alignment (2026-12-30): ONE height token for
+   every single-line control in every view/dialog, so rows line up
+   exactly (Add transaction screenshot: date input taller than the
+   Type select, Today button much shorter — padding-based heights
+   plus iOS date-input intrinsic height). Icon-only round buttons
+   keep their square size but centre within the row height.
+   ================================================================== */
+:root { --control-h: 48px; }
+
+/* All text-like inputs + selects: fixed height, no intrinsic
+   iOS date/month/search extra height. */
+input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]),
+select {
+  height: var(--control-h); min-height: var(--control-h);
+  padding-top: 0; padding-bottom: 0; line-height: 1.25;
+}
+input[type="date"], input[type="month"], input[type="search"] {
+  -webkit-appearance: none; appearance: none;
+}
+input[type="date"]::-webkit-date-and-time-value {
+  text-align: left; line-height: 1.25; margin: 0;
+}
+textarea { min-height: var(--control-h); line-height: 1.35; }
+
+/* All buttons (incl. .small / Today / chips / dialog actions /
+   startup / banner / settings / presets): same height. Excluded:
+   icon-only circles, bottom-nav, quick actions, card links,
+   archived toggle handled below, drag handle. */
+button:not(.icon-btn):not(.v2-nav-btn):not(.v2-nav-add):not(.v2-quick-btn):not(.v2-card-link):not(.drag-handle),
+.file-btn, .v2-chip {
+  height: var(--control-h); min-height: var(--control-h);
+  padding-top: 0; padding-bottom: 0; line-height: 1.2;
+}
+button.small { padding-top: 0; padding-bottom: 0; }
+.date-input-row { align-items: stretch; }
+.date-input-row .today-btn {
+  align-self: stretch; padding-inline: .85rem; font-size: .9rem;
+}
+.dialog-actions button, #signin-screen button { min-height: var(--control-h); }
+.month-picker-month { height: var(--control-h); min-height: var(--control-h); }
+
+/* Icon-only round buttons: square, centred in the 48px row. */
+.toolbar label button, .month-picker-year-btn {
+  width: 40px; height: 40px !important; min-height: 40px !important;
+  align-self: center;
+}
+.icon-btn { width: 40px; height: 40px; min-height: 40px; }
+#ui-switch-btn, #ui-switch-settings-btn { height: var(--control-h); min-height: var(--control-h); }
+
+/* Rows containing controls share the row height + centring:
+   month rows, Transactions header, Accounts toolbar, Cash Flow,
+   Settings, Register, form rows. */
+.toolbar, .toolbar label, .form-row, .xe-row, .banner,
+.overview-accounts-head, .v2-chips {
+  align-items: center;
+}
+.toolbar label { min-height: var(--control-h); }
+.switch-label { min-height: var(--control-h); }
+.archived-toggle {
+  min-height: var(--control-h); display: flex; align-items: center;
+}
+.v2-more-item { min-height: var(--control-h); }
+nav#tabs button { height: var(--control-h); min-height: var(--control-h);
+  padding-top: 0; padding-bottom: 0; }
+/* Month rows at 390px: label spans the row, month field flexes
+   (358 - "Month" ~52 - 4x40 shift circles - gaps ~28 = ~118px
+   field) instead of wrapping. */
+.toolbar label:has(> button) { flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; }
+.toolbar label:has(> button) input[type="month"] { flex: 1 1 auto; min-width: 0; }
