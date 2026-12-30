@@ -51,13 +51,9 @@
   <section id="tab-overview" class="tab active"></section>
 
   <section id="tab-transactions" class="tab">
-    <!-- Category filter + Add on one row; category bar is
-         Transactions-only (app.js toggles its hidden state). -->
-    <div class="toolbar tx-row" id="category-bar" hidden>
-      <select id="category-filter" aria-label="Category"><option value="">All categories</option></select>
-      <button id="add-tx-btn" type="button" class="primary">+ Add transaction</button>
-      <span id="category-summary" class="hint"></span>
-    </div>
+    <!-- Month row on top, then category filter + Add on one row
+         (category bar is Transactions-only; app.js toggles hidden),
+         then search + account filter. -->
     <div class="toolbar tx-row">
       <label>Month
         <button id="tx-month-prev-year" type="button" title="Previous year">«</button>
@@ -67,6 +63,11 @@
         <button id="tx-month-next-year" type="button" title="Next year">»</button>
       </label>
     </div>
+    <div class="toolbar tx-row" id="category-bar" hidden>
+      <select id="category-filter" aria-label="Category"><option value="">All categories</option></select>
+      <button id="add-tx-btn" type="button" class="primary">+ Add transaction</button>
+      <span id="category-summary" class="hint"></span>
+    </div>
     <div class="toolbar tx-row">
       <input id="tx-search" type="search" placeholder="Search note / category" aria-label="Search note or category, this month">
       <select id="tx-filter-account" aria-label="Account filter"><option value="">All accounts</option></select>
@@ -75,8 +76,7 @@
   </section>
 
   <section id="tab-accounts" class="tab">
-    <div class="toolbar">
-      <button id="add-account-btn" type="button" class="primary">+ Add account</button>
+    <div class="toolbar acct-row">
       <label>Month
         <button id="account-month-prev-year" type="button" title="Previous year">«</button>
         <button id="account-month-prev" type="button" title="Previous month">‹</button>
@@ -84,7 +84,10 @@
         <button id="account-month-next" type="button" title="Next month">›</button>
         <button id="account-month-next-year" type="button" title="Next year">»</button>
       </label>
+    </div>
+    <div class="toolbar acct-row acct-actions">
       <span id="accounts-archived-toggle"></span>
+      <button id="add-account-btn" type="button" class="primary">+ Add account</button>
     </div>
     <div id="account-list"></div>
   </section>
