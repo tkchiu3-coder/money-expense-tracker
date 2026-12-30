@@ -1,0 +1,3423 @@
+"use strict";
+/* Money Expense Tracker — static GitHub Pages app, Google Drive JSON store.
+   Storage (schemaVersion 2, "monthly"): money-expense-tracker-data.json is
+   an index (accounts, rates, budgets, recurring, nextTransactionId, and
+   per-month aggregates); transactions live in one file per month,
+   money-expense-tracker-YYYY-MM.json, loaded on demand so startup only
+   downloads the index + current month. Amounts in cents, credit balance
+   negative = owed, exchangeRates rate = base currency per 1 foreign unit. */
+
+const CURRENCIES = ["HKD","USD","CNY","JPY","EUR","GBP","AUD","CAD","SGD","TWD",
+  "KRW","THB","MYR","PHP","IDR","VND","INR","CHF","NZD","AED"];
+const CATEGORIES = ["Food & drink","Groceries","Transport","Housing","Utilities",
+  "Shopping","Entertainment","Health","Education","Travel","Insurance",
+  "Salary","Interest","Transfer","Card payment","Reconciliation","Other"];
+const CONFIG = window.APP_CONFIG || {};
+const DEMO = !CONFIG.GOOGLE_CLIENT_ID;
+const LS_DATA = "met-demo-data";
+const LS_FILE_ID = "met-drive-file-id";
+const LS_SIGNED_IN = "met-signed-in";
+const SS_TOKEN = "met-access-token";
+/* No personal records ship with this public app. First sign-in creates an
+   empty Drive file; existing records are brought in via Settings > Import
+   JSON (or inserted into the Drive file afterwards), never via the repo. */
+const EMPTY_DATA = {baseCurrency: "HKD", accounts: [], transactions: [],
+  exchangeRates: [], budgets: [], recurring: [], categories: []};
+
+let state = null;          // the index object (schemaVersion 2, see below)
+let monthCache = new Map(); // "YYYY-MM" -> {transactions, fileId, meta}
+let monthLoading = new Map(); // "YYYY-MM" -> Promise (dedupe loads)
+let txMonth = null;        // month shown in the Transactions tab
+let accountMonth = null;   // month shown in the Accounts tab
+let sharedMonth = null;    // selected month kept across Transactions/Accounts/Reports
+function setSharedMonth(mk) {
+  if (!mk) return;
+  sharedMonth = mk; txMonth = mk; accountMonth = mk;
+  for (const id of ["#tx-month", "#account-month", "#report-month"]) {
+    const el = document.querySelector(id);
+    if (el && el.value !== mk) el.value = mk;
+  }
+}
+function getSharedMonth() {
+  if (!sharedMonth) setSharedMonth(monthKeyOf(todayISO()));
+  return sharedMonth;
+}
+let cfFrom = null, cfTo = null, cfAccountId = ""; // Cash Flow tab state
+let cfRangeTouched = false; // user picked a range/preset manually
+let dirtyMonths = new Set(); // months with unsaved changes
+let indexDirty = false;
+let mode = DEMO ? "demo" : "drive";
+let driveFileId = localStorage.getItem(LS_FILE_ID) || null;
+let driveMeta = null;      // index file {modifiedTime, version} as loaded/saved
+let accessToken = null;
+let tokenExpiry = 0;
+let pendingSave = null;
+
+const $ = (sel) => document.querySelector(sel);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
+  (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const todayISO = () => {
+  const d = new Date();
+  return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") +
+    "-" + String(d.getDate()).padStart(2,"0");
+};
+const fmt = (cents, currency) => {
+  const v = (cents || 0) / 100;
+  try {
+    return new Intl.NumberFormat("en-HK",
+      {style:"currency", currency: currency || state.baseCurrency}).format(v);
+  } catch { return (currency || "") + " " + v.toFixed(2); }
+};
+const parseMoney = (str) => {
+  const v = parseFloat(String(str).replace(/,/g, ""));
+  return Number.isFinite(v) ? Math.round(v * 100) : NaN;
+};
+const nextId = (rows) => rows.reduce((m, r) => Math.max(m, r.id || 0), 0) + 1;
+const accountById = (id) => state.accounts.find((a) => a.id === id);
+/* categories:start (pure helpers, unit-tested under node) */
+/* Merge category lists: trim, dedupe, add hierarchical parents
+   ("Food" for "Food:Lunch"), sort with parents before children. */
+function mergeCategories(...lists) {
+  const set = new Set();
+  for (const list of lists) {
+    for (const raw of list || []) {
+      const cat = String(raw ?? "").trim();
+      if (!cat) continue;
+      const parts = cat.split(":").map((x) => x.trim()).filter(Boolean);
+      for (let i = 1; i <= parts.length; i++)
+        set.add(parts.slice(0, i).join(":"));
+    }
+  }
+  return [...set].sort((a, b) => {
+    if (b.startsWith(a + ":")) return -1;
+    if (a.startsWith(b + ":")) return 1;
+    return a.localeCompare(b);
+  });
+}
+/* categories:end */
+
+/* Built-in categories plus the index's saved category list (which
+   includes income-only categories that never appear in expense
+   aggregates) plus every category already used (from month aggregates
+   and budgets), so imported hierarchies stay selectable. */
+function knownCategories() {
+  const derived = [];
+  for (const entry of Object.values(state.months || {}))
+    derived.push(...Object.keys(entry.categoryExpenseBaseCents || {}));
+  for (const b of state.budgets || []) derived.push(b.category);
+  return mergeCategories(CATEGORIES, state.categories, derived);
+}
+
+/* Remember a category in the index so it stays in the filter/datalist
+   even if it is income-only or its transactions are later removed.
+   persist() saves the index, so callers just persist as usual. */
+function rememberCategory(cat) {
+  const clean = String(cat ?? "").trim();
+  if (!clean) return;
+  state.categories = mergeCategories(state.categories, [clean]);
+}
+const setStatus = (msg) => { $("#sync-status").textContent = msg; };
+
+/* monthly-storage:start (pure helpers, unit-tested under node) */
+
+const monthKeyOf = (dateStr) => String(dateStr).slice(0, 7);
+const monthFileName = (mk) => "money-expense-tracker-" + mk + ".json";
+const isMonthKey = (mk) => /^\d{4}-\d{2}$/.test(String(mk || ""));
+
+/* Base-currency cents for a transaction. Prefers the stored base amount
+   (historical rate); otherwise converts via rateLookup(currency), which
+   returns base-per-unit or null. */
+function txBaseCentsPure(t, accountsById, baseCurrency, rateLookup) {
+  if (t.baseCurrency === baseCurrency && t.baseAmountCents != null) {
+    return t.baseAmountCents;
+  }
+  const acc = accountsById[t.accountId];
+  const r = rateLookup(acc ? acc.currency : baseCurrency);
+  return r === null || r === undefined ? 0 : Math.round(t.amountCents * r);
+}
+
+/* Aggregates stored in the index per month, sufficient for balances,
+   overview, forecast and the last-6-months report without
+   downloading that month's transactions. accountDeltas are in each
+   account's own currency (balance movement); the *BaseCents figures are
+   in base currency. accountTxCounts counts both sides of a transfer
+   (account-delete guard). accountFlowBaseCents is income/expense only
+   (reports by-account table). */
+function computeMonthAggregates(transactions, accounts, baseCurrency, rateLookup) {
+  const byId = Object.fromEntries(accounts.map((a) => [a.id, a]));
+  const agg = {count: transactions.length, incomeBaseCents: 0,
+    expenseBaseCents: 0, netBaseDeltaCents: 0,
+    categoryExpenseBaseCents: {}, accountDeltas: {},
+    accountTxCounts: {}, accountFlowBaseCents: {}};
+  const delta = (id, cents) => {
+    if (id === null || id === undefined) return;
+    agg.accountDeltas[id] = (agg.accountDeltas[id] || 0) + cents;
+  };
+  const countTx = (id) => {
+    if (id === null || id === undefined) return;
+    agg.accountTxCounts[id] = (agg.accountTxCounts[id] || 0) + 1;
+  };
+  for (const t of transactions) {
+    countTx(t.accountId);
+    if (t.kind === "expense") {
+      delta(t.accountId, -t.amountCents);
+      const base = txBaseCentsPure(t, byId, baseCurrency, rateLookup);
+      agg.expenseBaseCents += base;
+      agg.netBaseDeltaCents -= base;
+      agg.categoryExpenseBaseCents[t.category] =
+        (agg.categoryExpenseBaseCents[t.category] || 0) + base;
+      const f = agg.accountFlowBaseCents[t.accountId] ||
+        (agg.accountFlowBaseCents[t.accountId] = {in: 0, out: 0});
+      f.out += base;
+    } else if (t.kind === "income") {
+      delta(t.accountId, t.amountCents);
+      const base = txBaseCentsPure(t, byId, baseCurrency, rateLookup);
+      agg.incomeBaseCents += base;
+      agg.netBaseDeltaCents += base;
+      const f = agg.accountFlowBaseCents[t.accountId] ||
+        (agg.accountFlowBaseCents[t.accountId] = {in: 0, out: 0});
+      f.in += base;
+    } else if (t.kind === "adjustment") {
+      delta(t.accountId, t.amountCents); // signed
+      // Stored base amount is absolute; sign follows amountCents.
+      agg.netBaseDeltaCents += Math.sign(t.amountCents) *
+        Math.abs(txBaseCentsPure(t, byId, baseCurrency, rateLookup));
+    } else if (t.kind === "transfer") {
+      delta(t.accountId, -t.amountCents);
+      countTx(t.counterAccountId);
+      delta(t.counterAccountId, t.counterAmountCents ?? t.amountCents);
+      // Net base effect: out of source, into destination (own-account
+      // transfers net ~zero; cross-currency uses each side's rate).
+      const counter = byId[t.counterAccountId];
+      const rCounter = !counter ? null : counter.currency === baseCurrency
+        ? 1 : rateLookup(counter.currency);
+      agg.netBaseDeltaCents -=
+        txBaseCentsPure(t, byId, baseCurrency, rateLookup);
+      agg.netBaseDeltaCents += rCounter === null || rCounter === undefined
+        ? 0 : Math.round((t.counterAmountCents ?? t.amountCents) * rCounter);
+    }
+  }
+  return agg;
+}
+
+function groupTransactionsByMonth(transactions) {
+  const months = {};
+  for (const t of transactions || []) {
+    const mk = monthKeyOf(t.date);
+    (months[mk] || (months[mk] = [])).push(t);
+  }
+  return months;
+}
+
+/* Old single-file shape (or a combined export) -> {index, monthsTx}.
+   Index month entries carry aggregates but no fileId yet. */
+function splitCombinedData(raw, rateLookup) {
+  const src = JSON.parse(JSON.stringify(raw || {}));
+  const index = {
+    schemaVersion: 2, storage: "monthly",
+    baseCurrency: src.baseCurrency || "HKD",
+    accounts: src.accounts || [],
+    exchangeRates: src.exchangeRates || [],
+    budgets: src.budgets || [],
+    recurring: src.recurring || [],
+    categories: mergeCategories(src.categories,
+      (src.transactions || []).map((t) => t.category)),
+    nextTransactionId: src.nextTransactionId ||
+      (src.transactions || []).reduce((m, t) => Math.max(m, t.id || 0), 0) + 1,
+    months: {}
+  };
+  const monthsTx = groupTransactionsByMonth(src.transactions || []);
+  const lookup = rateLookup || ((currency) => {
+    if (currency === index.baseCurrency) return 1;
+    const rows = index.exchangeRates
+      .filter((r) => r.currency === currency &&
+        (r.baseCurrency || index.baseCurrency) === index.baseCurrency)
+      .sort((a, b) => String(b.asOfDate).localeCompare(String(a.asOfDate)));
+    return rows.length ? rows[0].rate : null;
+  });
+  for (const [mk, txs] of Object.entries(monthsTx)) {
+    index.months[mk] = {fileId: null, fileName: monthFileName(mk),
+      ...computeMonthAggregates(txs, index.accounts, index.baseCurrency, lookup)};
+  }
+  return {index, monthsTx};
+}
+
+function isMonthlyIndex(raw) {
+  return !!raw && raw.schemaVersion === 2 && raw.storage === "monthly" &&
+    raw.months && typeof raw.months === "object" && !Array.isArray(raw.transactions);
+}
+
+/* Balances are derived: opening + sum of per-month accountDeltas. */
+function balancesFromIndex(index) {
+  const balances = {};
+  for (const a of index.accounts) balances[a.id] = a.openingBalanceCents || 0;
+  for (const entry of Object.values(index.months || {})) {
+    for (const [id, cents] of Object.entries(entry.accountDeltas || {})) {
+      if (balances[id] !== undefined) balances[id] += cents;
+    }
+  }
+  return balances;
+}
+
+/* Insert or replace `record` in a {month: [tx]} map, removing any older
+   copy from whichever month held it (cross-month edit). Returns the
+   affected month keys. */
+function moveTransaction(monthsTx, record) {
+  const affected = new Set();
+  for (const [mk, txs] of Object.entries(monthsTx)) {
+    const i = txs.findIndex((t) => t.id === record.id);
+    if (i >= 0) { txs.splice(i, 1); affected.add(mk); }
+  }
+  const mk = monthKeyOf(record.date);
+  (monthsTx[mk] || (monthsTx[mk] = [])).push(record);
+  affected.add(mk);
+  return [...affected];
+}
+/* Repair planning: probeResults maps month -> "ok" | "missing" (404) |
+   "error" (anything else). Only 404 months are repaired; other errors
+   are left alone so a transient failure never replaces a good file. */
+function planMonthRepair(months, probeResults) {
+  const repair = [], ok = [], unknown = [];
+  for (const mk of Object.keys(months || {}).sort()) {
+    const r = probeResults ? probeResults[mk] : undefined;
+    if (r === "missing") repair.push(mk);
+    else if (r === "ok") ok.push(mk);
+    else unknown.push(mk);
+  }
+  return {repair, ok, unknown};
+}
+const nextMonthKey = (mk) => {
+  const [y, m] = String(mk).split("-").map(Number);
+  const d = new Date(Date.UTC(y, m, 1)); // m is 1-based, so this is next month
+  return d.getUTCFullYear() + "-" + String(d.getUTCMonth() + 1).padStart(2, "0");
+};
+const emptyMonthAggregates = () => ({count: 0, incomeBaseCents: 0,
+  expenseBaseCents: 0, netBaseDeltaCents: 0,
+  categoryExpenseBaseCents: {}, accountDeltas: {},
+  accountTxCounts: {}, accountFlowBaseCents: {}});
+
+/* Begin/end balance for one account in month `mk`, from index
+   aggregates only (no month file download): Begin is the opening
+   balance plus every earlier month's delta; End adds this month's
+   delta. For the current month, End is the latest balance. */
+function accountBalancesForMonth(months, account, mk) {
+  let beginCents = account.openingBalanceCents || 0;
+  for (const [key, entry] of Object.entries(months || {})) {
+    if (key < mk) beginCents += (entry.accountDeltas || {})[account.id] || 0;
+  }
+  const deltaCents =
+    ((months || {})[mk] && months[mk].accountDeltas || {})[account.id] || 0;
+  return {beginCents, deltaCents, endCents: beginCents + deltaCents};
+}
+
+/* Base-currency Begin/End totals across accounts for month `mk`.
+   Accounts whose currency has no rate are excluded (and reported in
+   missingCurrencies when they carry a non-zero balance). */
+function monthBalanceTotals(accounts, months, mk, baseCurrency, rateLookup) {
+  let beginBaseCents = 0, endBaseCents = 0;
+  const missing = new Set();
+  for (const a of accounts || []) {
+    const {beginCents, endCents} = accountBalancesForMonth(months, a, mk);
+    const r = a.currency === baseCurrency ? 1 : rateLookup(a.currency);
+    if (r === null || r === undefined) {
+      if (beginCents || endCents) missing.add(a.currency);
+      continue;
+    }
+    beginBaseCents += Math.round(beginCents * r);
+    endBaseCents += Math.round(endCents * r);
+  }
+  return {beginBaseCents, endBaseCents, missingCurrencies: [...missing]};
+}
+
+const MONTH_NAMES = ["Jan","Feb","Mar","Apr","May","Jun",
+  "Jul","Aug","Sep","Oct","Nov","Dec"];
+function formatMonthLabel(mk) {
+  const [y, m] = String(mk).split("-").map(Number);
+  return (MONTH_NAMES[m - 1] || mk) + " " + y;
+}
+
+/* Cash Flow series from index aggregates only. Points: the Begin
+   balance of `fromMk`, then each month's End balance through `toMk`
+   (gap months carry forward). All-accounts values are base currency
+   (same totals as the Accounts tab: opening + converted deltas, so
+   older months without netBaseDeltaCents still chart exactly for
+   base-currency accounts); single-account values are that account's
+   currency. Future months are the caller's responsibility to exclude
+   from the default range (see cashFlowDefaultRange). */
+function cashFlowDefaultRange(months, currentMk) {
+  const keys = Object.keys(months || {}).filter((k) => k <= currentMk).sort();
+  return {fromMk: keys.length ? keys[0] : currentMk, toMk: currentMk};
+}
+function monthKeysBetween(fromMk, toMk) {
+  const keys = [];
+  let mk = fromMk;
+  while (mk <= toMk && keys.length < 1200) {
+    keys.push(mk);
+    mk = nextMonthKey(mk);
+  }
+  return keys;
+}
+function cashFlowSeries(accounts, months, opts) {
+  const {accountId, fromMk, toMk, baseCurrency, rateLookup} = opts;
+  const account = accountId
+    ? (accounts || []).find((a) => a.id === Number(accountId)) : null;
+  const beginEnd = (mk) => account
+    ? accountBalancesForMonth(months, account, mk)
+    : (() => { const t = monthBalanceTotals(accounts, months, mk,
+        baseCurrency, rateLookup);
+        return {beginCents: t.beginBaseCents, endCents: t.endBaseCents,
+          missingCurrencies: t.missingCurrencies}; })();
+  const keys = monthKeysBetween(fromMk, toMk);
+  const points = [];
+  let missingCurrencies = [];
+  keys.forEach((mk, i) => {
+    const r = beginEnd(mk);
+    if (r.missingCurrencies) missingCurrencies = r.missingCurrencies;
+    if (i === 0) points.push({mk, label: formatMonthLabel(mk) + " begin",
+      cents: r.beginCents});
+    points.push({mk, label: formatMonthLabel(mk) + " end",
+      cents: r.endCents});
+  });
+  return {points, currency: account ? account.currency : baseCurrency,
+    missingCurrencies};
+}
+/* monthly-storage:end */
+
+function normalizeIndex(raw) {
+  const s = JSON.parse(JSON.stringify(raw || {}));
+  s.schemaVersion = 2;
+  s.storage = "monthly";
+  s.baseCurrency = s.baseCurrency || "HKD";
+  s.accounts = s.accounts || [];
+  s.exchangeRates = s.exchangeRates || [];
+  s.budgets = s.budgets || [];
+  s.recurring = s.recurring || [];
+  s.categories = mergeCategories(s.categories);
+  s.months = s.months || {};
+  s.nextTransactionId = s.nextTransactionId || 1;
+  delete s.transactions;
+  recomputeBalances(s);
+  return s;
+}
+
+/* Refresh derived balanceCents on accounts from index aggregates. */
+function recomputeBalances(s) {
+  const balances = balancesFromIndex(s);
+  for (const a of s.accounts) a.balanceCents = balances[a.id] ?? (a.openingBalanceCents || 0);
+}
+
+/* Recompute one month's aggregates in the index from its loaded cache. */
+function refreshMonthAggregates(mk) {
+  const cached = monthCache.get(mk);
+  const prev = state.months[mk] || {};
+  const txs = cached ? cached.transactions : [];
+  // A repaired month awaiting refill holds an empty app-owned file while
+  // the index aggregates still describe the real records. Never recompute
+  // aggregates from that empty file (that would wipe balances/reports);
+  // only clear the flag once the file again holds at least count records.
+  const awaitingRefill = !!(prev.needsRefill || (cached && cached.needsRefill)) &&
+    txs.length < (prev.count || 0);
+  if (awaitingRefill) {
+    state.months[mk] = {...prev,
+      fileId: cached ? cached.fileId : (prev.fileId ?? null),
+      fileName: monthFileName(mk), needsRefill: true};
+  } else {
+    state.months[mk] = {
+      fileId: cached ? cached.fileId : (prev.fileId ?? null),
+      fileName: monthFileName(mk),
+      ...computeMonthAggregates(txs,
+        state.accounts, state.baseCurrency, rateToBase)
+    };
+    if (cached) cached.needsRefill = false;
+  }
+  recomputeBalances(state);
+}
+
+function monthAggregate(mk) {
+  return state.months[mk] || {count: 0, incomeBaseCents: 0, expenseBaseCents: 0,
+    categoryExpenseBaseCents: {}, accountDeltas: {}, accountTxCounts: {},
+    accountFlowBaseCents: {}};
+}
+
+/* Rate: base currency per 1 unit of `currency`. null if unknown. */
+function rateToBase(currency) {
+  if (currency === state.baseCurrency) return 1;
+  const rows = state.exchangeRates
+    .filter((r) => r.currency === currency &&
+      (r.baseCurrency || state.baseCurrency) === state.baseCurrency)
+    .sort((a, b) => String(b.asOfDate).localeCompare(String(a.asOfDate)));
+  return rows.length ? rows[0].rate : null;
+}
+function toBaseCents(cents, currency) {
+  const r = rateToBase(currency);
+  return r === null ? null : Math.round(cents * r);
+}
+function missingRateCurrencies() {
+  const used = new Set(state.accounts.map((a) => a.currency));
+  return [...used].filter((c) => rateToBase(c) === null);
+}
+
+/* ---------------- persistence: demo / Drive ---------------- */
+
+/* Demo keeps one localStorage blob in the old combined shape; in memory
+   it uses the same index + month cache as Drive mode. */
+function combinedData() {
+  const transactions = [];
+  for (const mk of Object.keys(state.months).sort()) {
+    const cached = monthCache.get(mk);
+    if (cached) transactions.push(...cached.transactions);
+  }
+  return {baseCurrency: state.baseCurrency, accounts: state.accounts,
+    transactions, exchangeRates: state.exchangeRates,
+    budgets: state.budgets, recurring: state.recurring,
+    categories: state.categories || [],
+    nextTransactionId: state.nextTransactionId};
+}
+function saveDemo() {
+  localStorage.setItem(LS_DATA, JSON.stringify(combinedData()));
+  dirtyMonths.clear(); indexDirty = false;
+  setStatus("Demo mode · saved in this browser " + new Date().toLocaleTimeString());
+}
+
+/* Restore a still-valid token saved before a refresh. */
+function restoreToken() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(SS_TOKEN) || "null");
+    if (saved && saved.token && Date.now() < saved.expiry - 60000) {
+      accessToken = saved.token;
+      tokenExpiry = saved.expiry;
+      return true;
+    }
+  } catch (e) { /* ignore */ }
+  return false;
+}
+
+/* Full-page redirect sign-in for webviews that block popups
+   (e.g. inside the Muse app: popup_failed_to_open). */
+function startRedirectAuth() {
+  // Normalize to the registered redirect URI: directory form with a
+  // trailing slash, never .../index.html (Google exact-matches this).
+  let path = location.pathname.replace(/index\.html$/, "");
+  if (!path.endsWith("/")) path += "/";
+  const params = new URLSearchParams({
+    client_id: CONFIG.GOOGLE_CLIENT_ID,
+    redirect_uri: location.origin + path,
+    response_type: "token",
+    scope: "https://www.googleapis.com/auth/drive.file",
+    include_granted_scopes: "true",
+    state: "met-signin"
+  });
+  location.href = "https://accounts.google.com/o/oauth2/v2/auth?" + params;
+}
+
+/* Pick up the access token Google returns in the URL fragment. */
+function handleRedirectToken() {
+  if (!location.hash || location.hash.length < 2) return false;
+  const params = new URLSearchParams(location.hash.slice(1));
+  const token = params.get("access_token");
+  if (!token || params.get("state") !== "met-signin") return false;
+  accessToken = token;
+  tokenExpiry = Date.now() + (Number(params.get("expires_in")) || 3600) * 1000;
+  try {
+    sessionStorage.setItem(SS_TOKEN,
+      JSON.stringify({token: accessToken, expiry: tokenExpiry}));
+    localStorage.setItem(LS_SIGNED_IN, "1");
+  } catch (e) { /* ignore */ }
+  history.replaceState(null, "", location.pathname + location.search);
+  return true;
+}
+
+async function driveFetch(url, options = {}, retry = true) {
+  if (!accessToken || Date.now() >= tokenExpiry - 60000) {
+    // Token expired: full-page redirect re-auth (no popup).
+    setStatus("Redirecting to Google sign-in…");
+    startRedirectAuth();
+    throw new Error("Sign-in expired, redirecting…");
+  }
+  const resp = await fetch(url, {
+    ...options,
+    headers: {...(options.headers || {}), Authorization: "Bearer " + accessToken}
+  });
+  if (resp.status === 401 && retry) {
+    accessToken = null; tokenExpiry = 0;
+    try { sessionStorage.removeItem(SS_TOKEN); } catch (e) { /* ignore */ }
+    setStatus("Redirecting to Google sign-in…");
+    startRedirectAuth();
+    throw new Error("Sign-in expired, redirecting…");
+  }
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => "");
+    throw new Error("Drive API " + resp.status + ": " + text.slice(0, 200));
+  }
+  return resp;
+}
+
+const DRIVE_API = "https://www.googleapis.com/drive/v3";
+const DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3";
+
+async function findFileByName(name) {
+  const q = encodeURIComponent(
+    "name = '" + name.replace(/'/g, "\\'") + "' and trashed = false");
+  const resp = await driveFetch(
+    DRIVE_API + "/files?q=" + q + "&fields=files(id,name,modifiedTime,version)");
+  const data = await resp.json();
+  return (data.files || [])[0] || null;
+}
+const findDataFile = () => findFileByName(CONFIG.DATA_FILE_NAME);
+
+async function downloadJsonFile(fileId) {
+  const resp = await driveFetch(DRIVE_API + "/files/" + fileId + "?alt=media");
+  return resp.json();
+}
+
+async function createDriveFile(name, content) {
+  const boundary = "met-" + Math.random().toString(36).slice(2);
+  const body =
+    "--" + boundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" +
+    JSON.stringify({name, mimeType: "application/json"}) +
+    "\r\n--" + boundary + "\r\nContent-Type: application/json\r\n\r\n" +
+    JSON.stringify(content, null, 2) +
+    "\r\n--" + boundary + "--";
+  const resp = await driveFetch(
+    DRIVE_UPLOAD + "/files?uploadType=multipart&fields=id,modifiedTime,version",
+    {method: "POST",
+     headers: {"Content-Type": "multipart/related; boundary=" + boundary},
+     body});
+  return resp.json();
+}
+
+async function updateDriveFile(fileId, content) {
+  const resp = await driveFetch(
+    DRIVE_UPLOAD + "/files/" + fileId +
+      "?uploadType=media&fields=id,modifiedTime,version",
+    {method: "PATCH",
+     headers: {"Content-Type": "application/json"},
+     body: JSON.stringify(content, null, 2)});
+  return resp.json();
+}
+
+async function fetchMeta(fileId) {
+  const resp = await driveFetch(
+    DRIVE_API + "/files/" + fileId + "?fields=id,modifiedTime,version");
+  return resp.json();
+}
+
+const metaChanged = (meta, known) => !!known &&
+  (String(meta.version) !== String(known.version) ||
+   meta.modifiedTime !== known.modifiedTime);
+
+/* Load one month's transactions on demand (cached). A month with no
+   index entry / no file yet loads as empty and its file is only created
+   lazily on first save. Demo mode: every month is already in cache. */
+function loadMonth(mk) {
+  if (monthCache.has(mk)) return Promise.resolve(monthCache.get(mk));
+  if (monthLoading.has(mk)) return monthLoading.get(mk);
+  const promise = (async () => {
+    const entry = state.months[mk];
+    if (mode === "demo" || !entry || !entry.fileId) {
+      const empty = {transactions: [], fileId: entry ? entry.fileId : null, meta: null};
+      monthCache.set(mk, empty);
+      return empty;
+    }
+    setStatus("Loading " + mk + "…");
+    const [raw, meta] = await Promise.all([
+      downloadJsonFile(entry.fileId), fetchMeta(entry.fileId)]);
+    const cached = {transactions: (raw && raw.transactions) || [],
+      fileId: entry.fileId, meta,
+      needsRefill: !!(raw && raw.needsRefill) || !!entry.needsRefill};
+    monthCache.set(mk, cached);
+    setStatus("Loaded " + mk + " " + new Date().toLocaleTimeString());
+    return cached;
+  })();
+  monthLoading.set(mk, promise);
+  promise.catch(() => {}).finally(() => monthLoading.delete(mk));
+  return promise;
+}
+const ensureMonths = (mks) => Promise.all([...new Set(mks)].map(loadMonth));
+
+/* Repair month file access: month files
+   created outside this app return 404 under drive.file. For each such
+   month, create a NEW app-owned file (same name, empty, needsRefill
+   marker), point the index at it, and keep every aggregate/count
+   unchanged. Muse then refills the transactions into the new files
+   (editing app-created files preserves app access). Accessible months
+   are untouched. Serialized with saves via saveChain (declared below;
+   repair only runs from user clicks, after declarations are evaluated). */
+async function repairMonthFilesAccess() {
+  if (mode === "demo") { alert("Demo mode has no Drive files to repair."); return; }
+  if (!state || !driveFileId) { alert("Sign in first."); return; }
+  const monthKeys = Object.keys(state.months || {}).sort();
+  if (!monthKeys.length) { alert("No month files in the index yet."); return; }
+  if (!confirm(
+      "Repair month file access?\n\n" +
+      "The app will check every month file in the index. For any it " +
+      "cannot access (created outside the app), it creates a new empty " +
+      "app-owned file and points the index at it. Your balances, " +
+      "totals and counts in the index are kept unchanged; afterwards " +
+      "tell Muse \"refill\" and Muse will write the transactions " +
+      "into the new files. Accessible months are not touched.")) return;
+  const run = saveChain.then(() => doRepairMonthFilesAccess(monthKeys));
+  saveChain = run.catch(() => {});
+  return run;
+}
+async function doRepairMonthFilesAccess(monthKeys) {
+  // Flush pending edits first so the index we rewrite is current.
+  if (dirtyMonths.size || indexDirty) {
+    clearTimeout(pendingSave);
+    if (!(await doSaveToDrive())) {
+      alert("Repair stopped: unsaved changes conflict with Drive. " +
+        "Reload first, then repair.");
+      return;
+    }
+  }
+  setStatus("Checking month file access…");
+  const probe = {};
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let probed = 0;
+  for (const mk of monthKeys) {
+    const entry = state.months[mk];
+    if (!entry || !entry.fileId) { probe[mk] = "missing"; continue; }
+    if (monthCache.has(mk) && monthCache.get(mk).fileId === entry.fileId) {
+      probe[mk] = "ok"; continue;
+    }
+    // Retry transient errors (e.g. Drive rate limits after probing
+    // hundreds of files) with backoff; only a real 404 means repair.
+    probe[mk] = "error";
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try { await fetchMeta(entry.fileId); probe[mk] = "ok"; break; }
+      catch (e) {
+        if (/Drive API 404/.test(e.message)) { probe[mk] = "missing"; break; }
+        if (attempt < 4) await sleep(1000 * 2 ** attempt);
+      }
+    }
+    if (++probed % 50 === 0) {
+      setStatus("Checking month file access… " + probed + "/" +
+        monthKeys.length);
+      await sleep(500);
+    }
+  }
+  const plan = planMonthRepair(state.months, probe);
+  if (!plan.repair.length) {
+    const msg = plan.unknown.length
+      ? "No inaccessible (404) month files found, but " +
+        plan.unknown.join(", ") + " could not be checked (other error). " +
+        "Nothing was changed."
+      : "All " + plan.ok.length + " month file(s) are already accessible. " +
+        "Nothing to repair.";
+    setStatus(msg); alert(msg); return;
+  }
+  // Conflict check on the index before creating anything.
+  const meta = await fetchMeta(driveFileId);
+  if (metaChanged(meta, driveMeta)) {
+    showConflict(meta);
+    alert("Repair stopped: the index changed elsewhere. Reload, then repair.");
+    return;
+  }
+  const repaired = [];
+  for (const mk of plan.repair) {
+    const created = await createDriveFile(monthFileName(mk),
+      {schemaVersion: 2, month: mk, transactions: [], needsRefill: true});
+    const entry = state.months[mk] || {fileName: monthFileName(mk),
+      ...emptyMonthAggregates()};
+    // Keep aggregates/counts exactly as they are; only repoint the file.
+    state.months[mk] = {...entry, fileId: created.id,
+      fileName: monthFileName(mk), needsRefill: true};
+    monthCache.set(mk, {transactions: [], fileId: created.id,
+      meta: created, needsRefill: true});
+    monthLoading.delete(mk);
+    repaired.push(mk);
+  }
+  recomputeBalances(state);
+  driveMeta = await updateDriveFile(driveFileId, state);
+  indexDirty = false;
+  hideConflict();
+  renderAll();
+  const msg = "Repaired " + repaired.length + " month file(s): " +
+    repaired.join(", ") + ". Balances/totals are unchanged. " +
+    "Now tell Muse \"refill\" so Muse writes the transactions " +
+    "into these new app-owned files." +
+    (plan.unknown.length
+      ? " Could not check: " + plan.unknown.join(", ") + "." : "");
+  setStatus("Repaired month files: " + repaired.join(", "));
+  alert(msg);
+}
+
+/* Best-effort on load: make sure app-owned month files exist for the
+   current and next month (zero aggregates if new), so Muse can insert
+   into them later without repair. Never blocks or breaks load. */
+function ensureCurrentAndNextMonthFiles() {
+  if (mode !== "drive" || !state || !driveFileId) return;
+  const run = saveChain.then(async () => {
+    const wanted = [monthKeyOf(todayISO())];
+    wanted.push(nextMonthKey(wanted[0]));
+    const missing = wanted.filter((mk) => {
+      const entry = state.months[mk];
+      return !entry || !entry.fileId;
+    });
+    if (!missing.length) return;
+    const meta = await fetchMeta(driveFileId);
+    if (metaChanged(meta, driveMeta)) return; // someone else is writing; skip
+    let changed = false;
+    for (const mk of missing) {
+      const entry = state.months[mk];
+      if (entry && (entry.count || 0) > 0) continue; // repair territory, not ours
+      const created = await createDriveFile(monthFileName(mk),
+        {schemaVersion: 2, month: mk, transactions: []});
+      state.months[mk] = {...(entry || emptyMonthAggregates()),
+        fileId: created.id, fileName: monthFileName(mk)};
+      if (!monthCache.has(mk) || !monthCache.get(mk).transactions.length) {
+        monthCache.set(mk, {transactions: [], fileId: created.id, meta: created});
+      }
+      changed = true;
+    }
+    if (changed) {
+      recomputeBalances(state);
+      driveMeta = await updateDriveFile(driveFileId, state);
+      renderAll();
+    }
+  });
+  saveChain = run.catch(() => {});
+  run.catch((e) => setStatus("Loaded (month pre-create skipped: " +
+    e.message + ")"));
+}
+
+/* Save dirty month files, then the index. Before writing anything,
+   re-check modifiedTime/version of the index and every dirty month
+   file; if someone else (e.g. Muse inserting a transaction) changed
+   one, show the conflict banner and write nothing. */
+let saveChain = Promise.resolve();
+function saveToDrive(force = false) {
+  const run = saveChain.then(() => doSaveToDrive(force));
+  saveChain = run.catch(() => {});
+  return run;
+}
+async function doSaveToDrive(force = false) {
+  if (!driveFileId) throw new Error("No Drive file yet — sign in first.");
+  const monthsToSave = [...dirtyMonths];
+  if (!force) {
+    const checks = [];
+    if (indexDirty || monthsToSave.length) {
+      checks.push(fetchMeta(driveFileId).then((meta) => ({meta, known: driveMeta})));
+    }
+    for (const mk of monthsToSave) {
+      const cached = monthCache.get(mk);
+      if (cached && cached.fileId && cached.meta) {
+        checks.push(fetchMeta(cached.fileId)
+          .then((meta) => ({meta, known: cached.meta})));
+      }
+    }
+    for (const {meta, known} of await Promise.all(checks)) {
+      if (metaChanged(meta, known)) {
+        showConflict(meta);
+        setStatus("⚠ Drive file changed elsewhere — not saved yet");
+        return false;
+      }
+    }
+  }
+  for (const mk of monthsToSave) {
+    const cached = monthCache.get(mk);
+    if (!cached) continue;
+    const content = {schemaVersion: 2, month: mk, transactions: cached.transactions,
+      ...(cached.needsRefill ? {needsRefill: true} : {})};
+    if (cached.fileId) {
+      cached.meta = await updateDriveFile(cached.fileId, content);
+    } else if (cached.transactions.length) {
+      const created = await createDriveFile(monthFileName(mk), content);
+      cached.fileId = created.id;
+      cached.meta = created;
+    }
+    refreshMonthAggregates(mk);
+    dirtyMonths.delete(mk);
+  }
+  recomputeBalances(state);
+  driveMeta = await updateDriveFile(driveFileId, state);
+  indexDirty = false;
+  hideConflict();
+  setStatus("Saved to Drive " + new Date().toLocaleTimeString());
+  return true;
+}
+
+function showConflict(meta) {
+  $("#conflict-text").textContent =
+    "A Drive data file changed since you loaded it (modified " +
+    new Date(meta.modifiedTime).toLocaleString() +
+    "). Reload to see the newer records, or overwrite with your copy.";
+  $("#conflict-banner").hidden = false;
+}
+function hideConflict() { $("#conflict-banner").hidden = true; }
+
+/* Persist after every mutation. `months` = month keys whose transaction
+   files changed; the index (accounts/settings/aggregates) is saved too.
+   Debounced for Drive; dirty flags accumulate across rapid edits. */
+function persist(months = []) {
+  for (const mk of months) {
+    dirtyMonths.add(mk);
+    refreshMonthAggregates(mk);
+  }
+  indexDirty = true;
+  recomputeBalances(state);
+  renderAll();
+  if (mode === "demo") { saveDemo(); return; }
+  setStatus("Saving…");
+  clearTimeout(pendingSave);
+  pendingSave = setTimeout(() => {
+    saveToDrive().catch((e) => setStatus("Save failed: " + e.message));
+  }, 600);
+}
+
+async function loadFromDrive() {
+  setStatus("Loading from Drive…");
+  monthCache = new Map();
+  monthLoading = new Map();
+  dirtyMonths = new Set();
+  indexDirty = false;
+  const file = await findDataFile();
+  if (!file) {
+    setStatus("First sign-in: creating " + CONFIG.DATA_FILE_NAME + " in Drive…");
+    state = normalizeIndex(splitCombinedData(EMPTY_DATA).index);
+    const created = await createDriveFile(CONFIG.DATA_FILE_NAME, state);
+    driveFileId = created.id;
+    driveMeta = created;
+  } else {
+    driveFileId = file.id;
+    driveMeta = file;
+    const raw = await downloadJsonFile(file.id);
+    if (isMonthlyIndex(raw)) {
+      state = normalizeIndex(raw);
+    } else {
+      // Migration: old single-file shape -> monthly files + index.
+      // Month files are written first, then the index replaces the old
+      // file, so a failure midway leaves the original data intact and
+      // migration simply retries on next sign-in.
+      setStatus("Migrating data to one file per month…");
+      const {index, monthsTx} = splitCombinedData(raw);
+      state = normalizeIndex(index);
+      for (const [mk, txs] of Object.entries(monthsTx)) {
+        if (!txs.length) continue;
+        const content = {schemaVersion: 2, month: mk, transactions: txs};
+        const existing = await findFileByName(monthFileName(mk));
+        let meta;
+        if (existing) {
+          meta = await updateDriveFile(existing.id, content);
+          state.months[mk].fileId = existing.id;
+        } else {
+          meta = await createDriveFile(monthFileName(mk), content);
+          state.months[mk].fileId = meta.id;
+        }
+        monthCache.set(mk, {transactions: txs,
+          fileId: state.months[mk].fileId, meta});
+      }
+      recomputeBalances(state);
+      driveMeta = await updateDriveFile(driveFileId, state);
+      setStatus("Migration done: " + Object.keys(monthsTx).length +
+        " month file(s)");
+    }
+  }
+  localStorage.setItem(LS_FILE_ID, driveFileId);
+  hideConflict();
+  // Startup loads only the index + current month.
+  txMonth = monthKeyOf(todayISO());
+  try { await loadMonth(txMonth); } catch (e) { /* error shown in tab */ }
+  setStatus("Loaded from Drive " + new Date().toLocaleTimeString());
+  showApp();
+  ensureCurrentAndNextMonthFiles();
+}
+
+/* ---------------- rendering ---------------- */
+
+const monthKey = monthKeyOf;
+function txBaseCents(t) {
+  return txBaseCentsPure(t,
+    Object.fromEntries(state.accounts.map((a) => [a.id, a])),
+    state.baseCurrency, rateToBase);
+}
+const loadedTx = (mk) => {
+  const cached = monthCache.get(mk);
+  return cached ? cached.transactions : null;
+};
+
+/* ---------------- v2 UI (rendering only) ----------------
+   Fork of app.js with a redesigned presentation layer. Data, auth,
+   import and Drive logic are unchanged; everything below only builds
+   markup / wires navigation on top of the existing renderers. */
+
+/* Pastel icon chips: glyph by keyword in the category/account label,
+   falling back to kind/type, then to the label's first letter. The
+   palette pair is chosen deterministically from a hash of the label
+   so a category always keeps its colour. */
+const V2_CHIP_PALETTE = [
+  ["#e0e7ff", "#4f46e5"], // indigo
+  ["#ccfbf1", "#0f766e"], // teal
+  ["#ffedd5", "#c2410c"], // orange
+  ["#ffe4e6", "#e11d48"], // coral
+  ["#f3e8ff", "#9333ea"], // purple
+  ["#dcfce7", "#15803d"], // green
+  ["#fce7f3", "#db2777"]  // pink
+];
+const V2_GLYPH_RULES = [
+  [/coffee|cafe|café|espresso/, "☕"],
+  [/invest|stock|securities|dividend|mutual fund|etf/, "📈"],
+  [/grocer|supermarket/, "🛒"],
+  [/food|lunch|dinner|breakfast|restaurant|dining|meal|drink|bakery|snack/, "🍽"],
+  [/transport|bus|mtr|taxi|train|fuel|petrol|parking|octopus|ferry/, "🚌"],
+  [/housing|rent|mortgage|home/, "🏠"],
+  [/utilit|electric|water|gas bill|phone|internet|broadband|bill/, "💡"],
+  [/shopping|cloth|retail|store|mall/, "🛍"],
+  [/entertainment|movie|cinema|music|game|netflix|subscription|concert/, "🎬"],
+  [/salary|income|payroll|bonus|interest/, "💰"],
+  [/transfer|card payment/, "⇄"],
+  [/medical|health|doctor|dental|hospital|pharmacy|clinic/, "🏥"],
+  [/insurance/, "🛡"],
+  [/travel|flight|hotel|trip|holiday|vacation|airline/, "✈"],
+  [/education|school|tuition|course|book/, "🎓"],
+  [/family|kids|child|children/, "👨‍👩‍👧"],
+  [/cash|wallet/, "💵"],
+  [/bank|savings|checking|deposit/, "🏦"],
+  [/credit|card|visa|mastercard|amex/, "💳"]
+];
+const V2_KIND_GLYPHS = {income: "💰", transfer: "⇄", adjustment: "⚖",
+  cash: "💵", bank: "🏦", credit: "💳"};
+function v2IconChip(label, kindOrType) {
+  const text = String(label ?? "");
+  const lower = text.toLowerCase();
+  let glyph = null;
+  for (const [re, g] of V2_GLYPH_RULES) {
+    if (re.test(lower)) { glyph = g; break; }
+  }
+  if (!glyph) glyph = V2_KIND_GLYPHS[kindOrType] || null;
+  if (!glyph) {
+    const first = text.split(":")[0].trim().charAt(0);
+    glyph = first ? first.toUpperCase() : "•";
+  }
+  let hash = 0;
+  for (let i = 0; i < lower.length; i++)
+    hash = (hash * 31 + lower.charCodeAt(i)) >>> 0;
+  const [bg, fg] = V2_CHIP_PALETTE[hash % V2_CHIP_PALETTE.length];
+  return `<span class="v2-icon-chip" aria-hidden="true"
+    style="--chip-bg:${bg};--chip-fg:${fg}">${esc(glyph)}</span>`;
+}
+
+const v2SignedFmt = (cents) =>
+  (cents >= 0 ? "+" : "−") + fmt(Math.abs(cents));
+/* " (+1.2%)" suffix for a change measured against a begin balance;
+   omitted when the begin balance is zero (not computable). */
+const v2PctSuffix = (changeCents, beginCents) => {
+  if (!beginCents) return "";
+  const pct = changeCents / Math.abs(beginCents) * 100;
+  return " (" + (pct >= 0 ? "+" : "−") + Math.abs(pct).toFixed(1) + "%)";
+};
+
+function v2HeroHtml(label, valueCents, pillText, pillPos, subpills, sub) {
+  return `<div class="v2-hero">
+    <div class="v2-hero-label">${esc(label)}</div>
+    <div class="v2-hero-value${valueCents < 0 ? " neg" : ""}">${fmt(valueCents)}</div>
+    <div><span class="v2-hero-pill${pillPos ? " pos" : " neg"}">${esc(pillText)}</span></div>
+    <div class="v2-hero-subpills">${subpills.map(([k, v]) =>
+      `<span class="v2-hero-subpill">${esc(k)} ${esc(v)}</span>`).join("")}</div>
+    ${sub ? `<div class="sub" style="opacity:.85;margin-top:.6rem;
+      font-size:.85rem">${esc(sub)}</div>` : ""}
+  </div>`;
+}
+
+/* Monthly-spending donut from the month aggregate's
+   categoryExpenseBaseCents, rolled up to parent categories
+   ("Food:Lunch" -> "Food"), top 5 plus Other. */
+const V2_DONUT_COLORS = ["#4f46e5", "#14b8a6", "#f59e0b", "#f43f5e",
+  "#a855f7", "#94a3b8"];
+function v2DonutCardHtml(agg, mk) {
+  const parents = {};
+  for (const [cat, v] of Object.entries(agg.categoryExpenseBaseCents || {})) {
+    if (!(v > 0)) continue;
+    const parent = cat.split(":")[0];
+    parents[parent] = (parents[parent] || 0) + v;
+  }
+  const sorted = Object.entries(parents).sort((a, b) => b[1] - a[1]);
+  const total = sorted.reduce((sum, [, v]) => sum + v, 0);
+  const head = `<div class="v2-card-head"><span>Monthly Spending</span>
+    <span class="meta">${esc(formatMonthLabel(mk))}</span></div>`;
+  if (!total) {
+    return `<div class="v2-card">${head}
+      <p class="empty">No spending recorded in ${esc(formatMonthLabel(mk))} yet.</p>
+    </div>`;
+  }
+  const slices = sorted.slice(0, 5);
+  const other = sorted.slice(5).reduce((sum, [, v]) => sum + v, 0);
+  if (other > 0) slices.push(["Other", other]);
+  const R = 48, C = 2 * Math.PI * R;
+  let offset = 0;
+  const segments = slices.map(([, v], i) => {
+    const frac = v / total;
+    const len = Math.max(0, frac * C - (slices.length > 1 ? 2 : 0));
+    const seg = `<circle cx="60" cy="60" r="${R}" fill="none"
+      stroke="${V2_DONUT_COLORS[i]}" stroke-width="18"
+      stroke-dasharray="${len.toFixed(2)} ${(C - len).toFixed(2)}"
+      stroke-dashoffset="${(-offset).toFixed(2)}"
+      transform="rotate(-90 60 60)"/>`;
+    offset += frac * C;
+    return seg;
+  }).join("");
+  const legend = slices.map(([name, v], i) => {
+    const pct = v / total * 100;
+    return `<span class="v2-legend-pill"><span class="v2-dot"
+      style="background:${V2_DONUT_COLORS[i]}"></span>${esc(name)}
+      <span class="v2-legend-amount">${fmt(v)} ·
+      ${pct < 1 ? "&lt;1" : Math.round(pct)}%</span></span>`;
+  }).join("");
+  return `<div class="v2-card">${head}
+    <div class="v2-donut-wrap">
+      <svg class="v2-donut" viewBox="0 0 120 120" role="img"
+        aria-label="Spending by category, total ${esc(fmt(total))}">
+        <circle cx="60" cy="60" r="${R}" fill="none"
+          stroke="rgba(148,163,184,.25)" stroke-width="18"/>
+        ${segments}
+        <text x="60" y="59" class="v2-donut-center-value"
+          style="font-size:14px">${esc(fmt(total))}</text>
+        <text x="60" y="76" class="v2-donut-center-label"
+          style="font-size:10px">spent</text>
+      </svg>
+      <div class="v2-legend">${legend}</div>
+    </div>
+  </div>`;
+}
+
+/* Transactions-tab kind chips: All / Income / Expenses. Transfers and
+   adjustments appear only under All. */
+let v2KindFilter = "all";
+/* Guard so the Overview recent list triggers at most one loadMonth
+   (and one re-render) per month, even if that load fails. */
+let v2RecentLoadAttemptedFor = null;
+
+/* Bottom-nav navigation reuses the existing tab switching by
+   simulating a click on the matching #tabs button, so protected
+   reset, category-bar visibility and per-tab renders all fire. */
+function v2NavTo(tab) {
+  const btn = document.querySelector('#tabs [data-tab="' + tab + '"]');
+  if (btn) btn.click();
+}
+function v2SyncBottomNav(tab) {
+  document.querySelectorAll(".v2-bottom-nav [data-v2-tab]").forEach((b) =>
+    b.classList.toggle("active", b.dataset.v2Tab === tab));
+  const moreBtn = document.querySelector(".v2-bottom-nav [data-v2-more]");
+  if (moreBtn) moreBtn.classList.toggle("active",
+    ["reports", "cashflow", "forecast", "settings"].includes(tab));
+}
+function v2CloseMore() {
+  document.querySelectorAll(".v2-more-backdrop, .v2-more-sheet")
+    .forEach((el) => { el.hidden = true; });
+}
+function v2ToggleMore() {
+  const sheet = document.querySelector(".v2-more-sheet");
+  const open = sheet && sheet.hidden;
+  document.querySelectorAll(".v2-more-backdrop, .v2-more-sheet")
+    .forEach((el) => { el.hidden = !open; });
+}
+/* Injected once, from showApp, so it never appears on the sign-in
+   screen. Clicks are handled by the document click delegation. */
+function v2InjectBottomNav() {
+  if (document.querySelector(".v2-bottom-nav")) return;
+  const nav = document.createElement("nav");
+  nav.className = "v2-bottom-nav";
+  nav.setAttribute("aria-label", "Primary");
+  nav.innerHTML = `
+    <button class="v2-nav-btn" type="button" data-v2-tab="overview">
+      <span aria-hidden="true">⌂</span><span>Overview</span></button>
+    <button class="v2-nav-btn" type="button" data-v2-tab="transactions">
+      <span aria-hidden="true">⇄</span><span>Transactions</span></button>
+    <button class="v2-nav-add" type="button" data-v2-add
+      aria-label="Add transaction">+</button>
+    <button class="v2-nav-btn" type="button" data-v2-tab="accounts">
+      <span aria-hidden="true">🏦</span><span>Accounts</span></button>
+    <button class="v2-nav-btn" type="button" data-v2-more
+      aria-label="More sections">
+      <span aria-hidden="true">•••</span><span>More</span></button>`;
+  document.body.appendChild(nav);
+  const backdrop = document.createElement("div");
+  backdrop.className = "v2-more-backdrop";
+  backdrop.hidden = true;
+  document.body.appendChild(backdrop);
+  const sheet = document.createElement("div");
+  sheet.className = "v2-more-sheet";
+  sheet.hidden = true;
+  sheet.innerHTML = [["reports", "Reports"], ["cashflow", "Cash Flow"],
+    ["forecast", "Forecast"], ["settings", "Settings"]]
+    .map(([tab, label]) => `<button class="v2-more-item" type="button"
+      data-v2-tab="${tab}">${label}</button>`).join("");
+  document.body.appendChild(sheet);
+}
+
+/* UI version switch: in v2 the buttons (index.html) read
+   "Old version" and switch back via localStorage + ?ui=old. */
+function v2WireUiSwitch() {
+  for (const id of ["#ui-switch-btn", "#ui-switch-settings-btn"]) {
+    const btn = $(id);
+    if (!btn || btn.dataset.v2Wired) continue;
+    btn.dataset.v2Wired = "1";
+    btn.textContent = "Old version";
+    btn.onclick = () => {
+      try { localStorage.setItem("met-ui", "old"); } catch (e) { /* ignore */ }
+      const url = new URL(location.href);
+      url.searchParams.set("ui", "old");
+      url.searchParams.delete("_r");
+      url.hash = ""; // never carry an OAuth token fragment into a reload
+      location.href = url.toString();
+    };
+  }
+}
+
+/* Overview account groups: Bank, Credit, Cash; alphabetical within a
+   group. Names starting with Z are archived: shown under a collapsed
+   "Archived" toggle per group until expanded. */
+const overviewArchivedExpanded = new Set();
+function overviewAccountsHtml() {
+  if (!state.accounts.length) return '<p class="empty">No accounts yet.</p>';
+  const byName = (x, y) => x.name.localeCompare(y.name, undefined,
+    {sensitivity: "base", numeric: true});
+  const isArchived = (a) => /^z/i.test(a.name.trim());
+  const groups = [["cash", "Cash"], ["credit", "Credit"], ["bank", "Bank"]];
+  const anyArchived = state.accounts.some(isArchived);
+  const allExpanded = groups.every(([type]) =>
+    !state.accounts.some((a) => a.type === type && isArchived(a)) ||
+    overviewArchivedExpanded.has(type));
+  let html = `<div class="row overview-accounts-head"><div class="grow">
+    <div class="title">Accounts</div></div>
+    <label class="switch-label"
+      title="Protected mode: accounts cannot be edited or deleted here">
+      <span>Protected</span>
+      <span class="switch"><input id="overview-protected" type="checkbox"
+        ${overviewProtected ? "checked" : ""}>
+      <span class="slider" aria-hidden="true"></span></span>
+    </label>
+    ${anyArchived ? `<button class="small" type="button"
+      data-action="toggle-all-archived">${allExpanded
+        ? "Collapse all" : "Expand all"}</button>` : ""}</div>`;
+  for (const [type, label] of groups) {
+    const inGroup = state.accounts.filter((a) => a.type === type);
+    if (!inGroup.length) continue;
+    const active = inGroup.filter((a) => !isArchived(a)).sort(byName);
+    const archived = inGroup.filter(isArchived).sort(byName);
+    const subtotal = inGroup.reduce((sum, a) => {
+      const base = toBaseCents(a.balanceCents, a.currency);
+      return base === null ? sum : sum + base;
+    }, 0);
+    html += `<div class="row account-group-head">
+      <div class="grow"><span class="day-title">${label}</span>
+      <span class="meta">(${inGroup.length})</span></div>
+      <div class="amount ${subtotal < 0 ? "neg" : ""}">${fmt(subtotal)}</div>
+      </div>`;
+    html += active.map(accountRow).join("");
+    if (archived.length) {
+      const expanded = overviewArchivedExpanded.has(type);
+      html += `<button class="archived-toggle" type="button"
+        data-action="toggle-archived" data-type="${type}"
+        aria-expanded="${expanded}">${expanded ? "▾" : "▸"}
+        Archived (${archived.length})</button>`;
+      if (expanded) html += archived.map(accountRow).join("");
+    }
+  }
+  return html;
+}
+
+function renderOverview() {
+  let assets = 0, owed = 0, net = 0;
+  for (const a of state.accounts) {
+    const base = toBaseCents(a.balanceCents, a.currency);
+    if (base === null) continue;
+    net += base;
+    if (a.type === "credit") owed += -Math.min(base, 0);
+    else assets += base;
+  }
+  const currentMk = monthKey(todayISO());
+  const agg = monthAggregate(currentMk);
+  const income = agg.incomeBaseCents, expense = agg.expenseBaseCents;
+  const monthChange = income - expense;
+  const totals = monthBalanceTotals(state.accounts, state.months,
+    currentMk, state.baseCurrency, rateToBase);
+  const missing = missingRateCurrencies();
+  /* Recent transactions: latest 5 of the current month, reusing
+     txRow so click-edit / swipe-delete work. Edit/delete resolve
+     their month from the row's tab in handleItemAction (Overview
+     rows are always the current month), so txMonth / the shared
+     month are left untouched here. */
+  const recentTxs = loadedTx(currentMk);
+  if (recentTxs === null && v2RecentLoadAttemptedFor !== currentMk) {
+    v2RecentLoadAttemptedFor = currentMk;
+    loadMonth(currentMk).then(() => {
+      if ($("#tab-overview").classList.contains("active")) renderOverview();
+    }).catch(() => { /* recent list keeps its loading note */ });
+  }
+  const recentRows = recentTxs === null
+    ? '<p class="empty">Loading recent transactions…</p>'
+    : ([...recentTxs]
+        .sort((a, b) => String(b.date).localeCompare(String(a.date)) ||
+          b.id - a.id)
+        .slice(0, 5).map(txRow).join("") ||
+      '<p class="empty">No transactions this month yet.</p>');
+  $("#tab-overview").innerHTML = `
+    ${missing.length ? `<p class="error">Missing exchange rate for
+      ${missing.map(esc).join(", ")} — totals exclude those accounts.
+      Add rates in Settings.</p>` : ""}
+    <div class="v2-home-grid">
+      <div class="v2-hero-wrap">
+        ${v2HeroHtml("Total Balance", net,
+          v2SignedFmt(monthChange) + " · " + formatMonthLabel(currentMk) +
+            v2PctSuffix(monthChange, totals.beginBaseCents),
+          monthChange >= 0,
+          [["Assets", fmt(assets)], ["Owed", fmt(owed)]],
+          "base " + state.baseCurrency + " · in " + fmt(income) +
+            " · out " + fmt(expense) + " this month")}
+        <div class="v2-quick">
+          <button class="v2-quick-btn" type="button" data-v2-nav="add">
+            <span class="v2-quick-icon" aria-hidden="true">+</span>
+            Add transaction</button>
+          <button class="v2-quick-btn" type="button" data-v2-nav="transactions">
+            <span class="v2-quick-icon" aria-hidden="true">⇄</span>
+            Transactions</button>
+          <button class="v2-quick-btn" type="button" data-v2-nav="accounts">
+            <span class="v2-quick-icon" aria-hidden="true">🏦</span>
+            Accounts</button>
+          <button class="v2-quick-btn" type="button" data-v2-nav="cashflow">
+            <span class="v2-quick-icon" aria-hidden="true">📈</span>
+            Cash Flow</button>
+        </div>
+      </div>
+      ${v2DonutCardHtml(agg, currentMk)}
+      <div class="v2-card">
+        <div class="v2-card-head"><span>Recent transactions</span>
+          <button class="v2-card-link" type="button"
+            data-v2-nav="transactions">See all</button></div>
+        ${recentRows}
+      </div>
+    </div>
+    ${overviewAccountsHtml()}`;
+}
+
+/* Item rows: click/tap = edit (or open-register in Accounts),
+   swipe/drag left = delete. No Edit/Delete buttons. */
+/* Overview protected mode: ON by default on load and whenever the
+   Overview tab is entered; while on, Overview account rows cannot
+   be edited (click) or deleted (swipe). Archived expand/collapse
+   still works. Accounts/Register behavior is unaffected. */
+let overviewProtected = true;
+/* Accounts view: Z-prefixed (archived) accounts hidden until toggled on. */
+let accountsShowArchived = false;
+function swipeWrap(inner, clickAction, deleteAction, id, label, grid,
+    noDelete) {
+  return `<div class="swipe-wrap${grid ? " grid" : ""}" tabindex="0"
+    role="button" data-action="${clickAction}" data-delete-action="${deleteAction}"
+    data-id="${id}" aria-label="${esc(label)} — activate to ${
+      clickAction === "open-register" ? "open register" : "edit"
+    }${noDelete ? " (protected: delete disabled)" : ", swipe left to delete"}">
+    <div class="swipe-bg" aria-hidden="true">Delete</div>${inner}</div>`;
+}
+
+function accountRow(a) {
+  const base = toBaseCents(a.balanceCents, a.currency);
+  const extra = [
+    a.type,
+    a.creditLimitCents != null ? "limit " + fmt(a.creditLimitCents, a.currency) : "",
+    a.statementDay ? "statement day " + a.statementDay : "",
+    a.dueDay ? "due day " + a.dueDay : "",
+    a.lastReconciledDate ? "reconciled " + a.lastReconciledDate : ""
+  ].filter(Boolean).join(" · ");
+  return swipeWrap(`<div class="row swipe-inner">
+    ${v2IconChip(a.name, a.type)}
+    <div class="grow"><div class="title">${esc(a.name)}</div>
+      <div class="meta">${esc(extra)}</div></div>
+    <div class="amount ${a.balanceCents < 0 ? "neg" : ""}">
+      ${fmt(a.balanceCents, a.currency)}
+      ${base !== null && a.currency !== state.baseCurrency
+        ? `<div class="meta">≈ ${fmt(base)}</div>` : ""}
+    </div>
+  </div>`, "edit-account", "delete-account", a.id, a.name, false,
+    overviewProtected);
+}
+
+/* Accounts tab row for a selected month: Begin (opening + earlier
+   months' deltas) and End (Begin + this month's delta), computed from
+   index aggregates only. Current month End = latest balance. */
+function accountMonthRow(a, mk, isCurrent) {
+  const {beginCents, endCents} =
+    accountBalancesForMonth(state.months, a, mk);
+  const extra = [
+    a.creditLimitCents != null ? "limit " + fmt(a.creditLimitCents, a.currency) : "",
+    a.statementDay ? "statement day " + a.statementDay : "",
+    a.dueDay ? "due day " + a.dueDay : "",
+    a.lastReconciledDate ? "reconciled " + a.lastReconciledDate : ""
+  ].filter(Boolean).join(" · ");
+  const baseBegin = toBaseCents(beginCents, a.currency);
+  const baseEnd = toBaseCents(endCents, a.currency);
+  const showBase = a.currency !== state.baseCurrency &&
+    baseBegin !== null && baseEnd !== null && (beginCents || endCents);
+  const meta = [extra, showBase ? `≈ ${fmt(baseBegin)} → ${fmt(baseEnd)}` : ""]
+    .filter(Boolean).join(" · ");
+  return swipeWrap(`<div class="account-grid-row register-link swipe-inner"
+      title="Open account register">
+    <div class="grow v2-acct-name"
+      style="display:flex;align-items:center;gap:.6rem;min-width:0">
+      ${v2IconChip(a.name, a.type)}
+      <div style="min-width:0"><div class="title">${esc(a.name)}</div>
+      ${meta ? `<div class="meta">${esc(meta)}</div>` : ""}</div></div>
+    <div class="amount ${beginCents < 0 ? "neg" : ""}">
+      ${fmt(beginCents, a.currency)}</div>
+    <div class="amount ${endCents < 0 ? "neg" : ""}">
+      ${fmt(endCents, a.currency)}</div>
+  </div>`, "open-register", "delete-account", a.id, a.name, true);
+}
+
+function renderAccounts() {
+  accountMonth = getSharedMonth();
+  const picker = $("#account-month");
+  if (picker && picker.value !== accountMonth) picker.value = accountMonth;
+  const mk = accountMonth;
+  const isCurrent = mk === monthKey(todayISO());
+  const totals = monthBalanceTotals(state.accounts, state.months, mk,
+    state.baseCurrency, rateToBase);
+  const totalsHtml = totals.missingCurrencies.length
+    ? `<p class="error">Missing exchange rate for
+      ${totals.missingCurrencies.map(esc).join(", ")} — totals exclude those accounts.
+      Add rates in Settings.</p>` : "";
+  /* v2 hero: net worth for the selected month. monthBalanceTotals
+     gives begin/end only, so the Assets/Liabilities split is summed
+     from each account's End balance converted to base (accounts with
+     no rate excluded, as in the totals). */
+  let v2Assets = 0, v2Liabilities = 0;
+  for (const a of state.accounts) {
+    const {endCents} = accountBalancesForMonth(state.months, a, mk);
+    const base = toBaseCents(endCents, a.currency);
+    if (base === null) continue;
+    if (base >= 0) v2Assets += base; else v2Liabilities += -base;
+  }
+  const v2Change = totals.endBaseCents - totals.beginBaseCents;
+  const heroHtml = v2HeroHtml(
+    "Total Net Worth · " + formatMonthLabel(mk), totals.endBaseCents,
+    v2SignedFmt(v2Change) + " · " + formatMonthLabel(mk) +
+      v2PctSuffix(v2Change, totals.beginBaseCents),
+    v2Change >= 0,
+    [["Assets", fmt(v2Assets)], ["Liabilities", fmt(v2Liabilities)]],
+    "base " + state.baseCurrency);
+  // Grouped Cash / Bank / Credit headings only (no group subtotals);
+  // Begin and End are two aligned columns throughout. Z-prefixed
+  // (archived) accounts are hidden unless the toggle is on.
+  const isArchived = (a) => /^z/i.test(a.name.trim());
+  const archivedCount = state.accounts.filter(isArchived).length;
+  const toggleHost = $("#accounts-archived-toggle");
+  if (toggleHost) toggleHost.innerHTML = archivedCount ? `
+    <label class="switch-label"
+      title="Show archived accounts (names starting with Z)">
+      <span>Archived (Z) (${archivedCount})</span>
+      <span class="switch"><input type="checkbox" id="accounts-archived"
+        ${accountsShowArchived ? "checked" : ""}>
+      <span class="slider"></span></span>
+    </label>` : "";
+  const groups = [["cash", "Cash"], ["bank", "Bank"], ["credit", "Credit"]];
+  const knownTypes = new Set(groups.map(([t]) => t));
+  const otherAccounts = state.accounts.filter((a) => !knownTypes.has(a.type));
+  if (otherAccounts.length) groups.push(["other", "Other"]);
+  const groupCards = groups.map(([type, label]) => {
+    const all = type === "other" ? otherAccounts
+      : state.accounts.filter((a) => a.type === type);
+    const accounts = accountsShowArchived ? all
+      : all.filter((a) => !isArchived(a));
+    if (!accounts.length) return "";
+    return `<div class="v2-group-card"><div class="account-group-head account-grid-row">
+        <div class="day-title">${label} <span class="meta">(${accounts.length})</span></div>
+        <div class="amount"></div>
+        <div class="amount"></div>
+      </div>` +
+      accounts.map((a) => accountMonthRow(a, mk, isCurrent)).join("") +
+      "</div>";
+  }).filter(Boolean);
+  const headerHtml = state.accounts.length ? `<div class="account-grid-head account-grid-row">
+      <div>Account</div><div class="amount">Begin</div>
+      <div class="amount">End</div>
+    </div>` : "";
+  /* Header goes inside the first group card so its Begin/End columns
+     share the card padding and stay aligned with the rows. */
+  if (headerHtml && groupCards.length) {
+    groupCards[0] = groupCards[0].replace('<div class="v2-group-card">',
+      '<div class="v2-group-card">' + headerHtml);
+  }
+  $("#account-list").innerHTML = totalsHtml + heroHtml +
+    (groupCards.join("") ||
+      headerHtml + '<p class="empty">No accounts yet.</p>');
+}
+
+/* perspectiveId (Account Register): show the row from that account's
+   point of view — a transfer INTO it is +counterAmount in its own
+   currency, a transfer out is −amount. Without it, Transactions view
+   keeps the source-account perspective. */
+function txRow(t, perspectiveId) {
+  const acc = accountById(t.accountId);
+  const counter = accountById(t.counterAccountId);
+  const incoming = perspectiveId != null && t.kind === "transfer" &&
+    t.counterAccountId === perspectiveId && t.accountId !== perspectiveId;
+  const outgoing = perspectiveId != null && t.kind === "transfer" && !incoming;
+  const sign = incoming || t.kind === "income" ? "+" :
+    t.kind === "adjustment" ? (t.amountCents >= 0 ? "+" : "−") : "−";
+  const cls = incoming || t.kind === "income" ||
+      (t.kind === "adjustment" && t.amountCents >= 0)
+    ? "pos" : t.kind === "transfer" && !outgoing ? "" : "neg";
+  const orig = t.currency && acc && t.currency !== acc.currency
+    ? ` · orig ${fmt(t.originalAmountCents, t.currency)} @ ${t.rateToAccount}` : "";
+  const dest = incoming
+    ? ` ← ${esc(acc ? acc.name : "?")}`
+    : t.kind === "transfer" && counter
+    ? ` → ${esc(counter.name)} ${fmt(t.counterAmountCents ?? t.amountCents, counter.currency)}` : "";
+  const shownAccount = incoming ? counter : acc;
+  const shownCents = incoming
+    ? Math.abs(t.counterAmountCents ?? t.amountCents)
+    : Math.abs(t.amountCents);
+  const shownBase = incoming && counter
+    ? toBaseCents(t.counterAmountCents ?? t.amountCents, counter.currency)
+    : txBaseCents(t);
+  return swipeWrap(`<div class="row swipe-inner">
+    ${v2IconChip(t.category, t.kind)}
+    <div class="grow">
+      <div class="title">${esc(t.category)}${t.note ? " — " + esc(t.note) : ""}</div>
+      <div class="meta">${esc(t.date)} · ${esc(shownAccount ? shownAccount.name : "?")} · ${esc(t.kind)}${dest}${esc(orig)}${t.scheduled ? " · scheduled: " + esc(t.scheduled) : ""}</div>
+    </div>
+    <div class="amount ${cls}">${sign}${fmt(shownCents, shownAccount ? shownAccount.currency : state.baseCurrency)}
+      ${shownAccount && shownAccount.currency !== state.baseCurrency && shownBase !== null
+        ? `<div class="meta">≈ ${fmt(Math.abs(shownBase))}</div>` : ""}
+    </div>
+  </div>`, "edit-tx", "delete-tx", t.id, t.category);
+}
+
+/* Top category bar: parents plus indented subcategories; selecting a
+   parent matches all its subcategories. */
+function renderCategoryBar() {
+  const sel = $("#category-filter");
+  const current = sel.value;
+  const cats = knownCategories();
+  const parents = [...new Set(cats.map((c) => c.split(":")[0]))].sort();
+  let html = '<option value="">All categories</option>';
+  for (const p of parents) {
+    html += `<option value="${esc(p)}">${esc(p)}</option>`;
+    for (const c of cats.filter((x) => x.startsWith(p + ":")).sort())
+      html += `<option value="${esc(c)}">&nbsp;&nbsp;${esc(c)}</option>`;
+  }
+  sel.innerHTML = html;
+  sel.value = current;
+}
+const categoryMatches = (t, filter) =>
+  !filter || t.category === filter || t.category.startsWith(filter + ":");
+
+function monthLoadErrorHtml(mk, e) {
+  const is404 = /404/.test(e.message);
+  return '<p class="error">Could not load ' + esc(mk) + ": " + esc(e.message) +
+    (is404
+      ? " — this month file was created outside the app, so Google " +
+        "hides it from the app.</p>" +
+        '<div class="toolbar">' +
+        '<button type="button" class="primary" data-action="repair-months">' +
+        "Repair month files</button></div>" +
+        '<p class="hint">Repair creates app-owned ' +
+        "month files, keeps all totals, then Muse refills the " +
+        "transactions. (Settings &gt; Repair month file access does " +
+        "the same.)</p>"
+      : "</p>");
+}
+
+/* day-grouping:start (pure helpers, unit-tested under node) */
+/* Group already-sorted (newest first) visible rows by calendar day,
+   preserving row order within each day. Totals are base-currency cents
+   for the visible rows only; transfers are excluded from income/expense
+   (money moving between own accounts), adjustments count signed. */
+function groupTransactionsByDay(rows, baseCentsFn) {
+  const groups = [];
+  const byDate = new Map();
+  for (const t of rows) {
+    let g = byDate.get(t.date);
+    if (!g) {
+      g = {date: t.date, rows: [], count: 0, incomeBaseCents: 0,
+        expenseBaseCents: 0, adjustmentBaseCents: 0, netBaseCents: 0};
+      byDate.set(t.date, g);
+      groups.push(g);
+    }
+    g.rows.push(t);
+    g.count++;
+    const base = Math.abs(baseCentsFn(t));
+    if (t.kind === "income") g.incomeBaseCents += base;
+    else if (t.kind === "expense") g.expenseBaseCents += base;
+    else if (t.kind === "adjustment") {
+      g.adjustmentBaseCents += (t.amountCents >= 0 ? base : -base);
+    }
+    // transfer: excluded from income/expense/net
+  }
+  for (const g of groups) {
+    g.netBaseCents = g.incomeBaseCents - g.expenseBaseCents +
+      g.adjustmentBaseCents;
+  }
+  return groups;
+}
+
+/* "2026-12-29" -> "Tue 29 Dec 2026" (UTC so timezone never shifts day). */
+function formatDayLabel(dateStr) {
+  const d = new Date(String(dateStr) + "T00:00:00Z");
+  if (Number.isNaN(d.getTime())) return String(dateStr);
+  return new Intl.DateTimeFormat("en-GB", {weekday: "short", day: "numeric",
+    month: "short", year: "numeric", timeZone: "UTC"}).format(d)
+    .replace(",", "");
+}
+/* day-grouping:end */
+
+function dayGroupHeader(g) {
+  const parts = [];
+  if (g.incomeBaseCents) parts.push(
+    '<span class="pos">in +' + fmt(g.incomeBaseCents) + "</span>");
+  if (g.expenseBaseCents) parts.push(
+    '<span class="neg">out −' + fmt(g.expenseBaseCents) + "</span>");
+  if (g.adjustmentBaseCents) parts.push(
+    "adj " + (g.adjustmentBaseCents >= 0 ? "+" : "−") +
+    fmt(Math.abs(g.adjustmentBaseCents)));
+  if (!parts.length) parts.push("transfers only");
+  else parts.push("net " + (g.netBaseCents >= 0 ? "+" : "−") +
+    fmt(Math.abs(g.netBaseCents)));
+  return '<div class="day-group-header">' +
+    '<div><span class="day-title">' + esc(formatDayLabel(g.date)) +
+    '</span> <span class="meta">' + g.count +
+    (g.count === 1 ? " transaction" : " transactions") + "</span></div>" +
+    '<div class="day-totals">' + parts.join(" · ") + "</div></div>";
+}
+
+function renderTransactions() {
+  txMonth = getSharedMonth();
+  const picker = $("#tx-month");
+  if (picker && picker.value !== txMonth) picker.value = txMonth;
+  renderCategoryBar();
+  const q = ($("#tx-search").value || "").toLowerCase();
+  const accFilter = $("#tx-filter-account").value;
+  const catFilter = $("#category-filter").value;
+  const txs = loadedTx(txMonth);
+  if (txs === null) {
+    $("#tx-list").innerHTML = '<p class="empty">Loading ' + esc(txMonth) + '…</p>';
+    loadMonth(txMonth).then(renderTransactions)
+      .catch((e) => { $("#tx-list").innerHTML =
+        monthLoadErrorHtml(txMonth, e); });
+  } else {
+    const rows = [...txs]
+      .sort((a, b) => String(b.date).localeCompare(String(a.date)) || b.id - a.id)
+      .filter((t) => !accFilter || t.accountId === Number(accFilter))
+      .filter((t) => categoryMatches(t, catFilter))
+      .filter((t) => !q || (t.category + " " + (t.note || "")).toLowerCase().includes(q));
+    const cachedMonth = monthCache.get(txMonth);
+    const awaiting = cachedMonth && cachedMonth.needsRefill &&
+      (monthAggregate(txMonth).count || 0) > txs.length;
+    /* v2 summary + kind chips. Inflow/outflow are computed from the
+       rows after the search/account/category filters but before the
+       kind chip, so the summary stays stable while chips toggle;
+       the chip then filters the list itself. */
+    const inflow = rows.filter((t) => t.kind === "income")
+      .reduce((sum, t) => sum + Math.abs(txBaseCents(t)), 0);
+    const outflow = rows.filter((t) => t.kind === "expense")
+      .reduce((sum, t) => sum + Math.abs(txBaseCents(t)), 0);
+    const visibleRows = v2KindFilter === "all" ? rows
+      : rows.filter((t) => t.kind === v2KindFilter);
+    const summaryHtml = `<div class="v2-summary">
+      <div class="v2-card-head"><span>${esc(formatMonthLabel(txMonth))}</span>
+        <span class="meta">${rows.length} transaction(s)</span></div>
+      <div class="v2-summary-cols">
+        <div class="v2-summary-col">
+          <div class="v2-summary-label">Total Inflow</div>
+          <div class="v2-summary-value pos">+${fmt(inflow)}</div></div>
+        <div class="v2-summary-col">
+          <div class="v2-summary-label">Total Outflow</div>
+          <div class="v2-summary-value neg">−${fmt(outflow)}</div></div>
+      </div>
+    </div>
+    <div class="v2-chips" role="group" aria-label="Filter by type">
+      ${[["all", "All"], ["income", "Income"], ["expense", "Expenses"]]
+        .map(([value, label]) => `<button class="v2-chip${
+          v2KindFilter === value ? " active" : ""}" type="button"
+          data-v2-chip="${value}"
+          aria-pressed="${v2KindFilter === value}">${label}</button>`)
+        .join("")}
+    </div>`;
+    $("#tx-list").innerHTML = (awaiting
+      ? '<p class="error">' + esc(txMonth) + " was repaired and is " +
+        "awaiting refill: totals/balances are preserved (" +
+        monthAggregate(txMonth).count + " transaction(s) in the index), " +
+        'but the records are not in this file yet. Tell Muse "refill".</p>'
+      : "") + summaryHtml + (groupTransactionsByDay(visibleRows, txBaseCents)
+        .map((g) => '<div class="v2-day-card">' + dayGroupHeader(g) +
+          g.rows.map(txRow).join("") + "</div>")
+        .join("") ||
+      '<p class="empty">No ' +
+      (v2KindFilter === "income" ? "income " :
+        v2KindFilter === "expense" ? "expense " : "") +
+      "transactions in " + esc(txMonth) +
+      (catFilter ? " for category " + esc(catFilter) : "") + '.</p>');
+    const spent = rows.filter((t) => t.kind === "expense")
+      .reduce((s, t) => s + txBaseCents(t), 0);
+    const earned = rows.filter((t) => t.kind === "income")
+      .reduce((s, t) => s + txBaseCents(t), 0);
+    $("#category-summary").textContent = catFilter
+      ? txMonth + " · " + rows.length + " transaction(s) · spent " +
+        fmt(spent) + (earned ? " · income " + fmt(earned) : "")
+      : "";
+  }
+  const sel = $("#tx-filter-account");
+  const current = sel.value;
+  sel.innerHTML = '<option value="">All accounts</option>' + state.accounts
+    .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+  sel.value = current;
+}
+
+/* ---------------- Account Register ----------------
+   Opened by clicking an account in Accounts view. Like Transactions,
+   but only the selected account's records (transfers in AND out),
+   shown from that account's perspective, with an account selector
+   on top to switch without going back. */
+let registerAccountId = null;
+
+function openRegister(accountId) {
+  registerAccountId = accountId;
+  document.querySelectorAll("#tabs button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.tab === "accounts"));
+  document.querySelectorAll(".tab").forEach((sec) =>
+    sec.classList.toggle("active", sec.id === "tab-register"));
+  $("#category-bar").hidden = true;
+  v2SyncBottomNav("accounts");
+  renderRegister();
+}
+
+/* Signed base-currency effect of a transaction on one account:
+   income/transfer-in positive, expense/transfer-out negative. */
+function registerSignedBaseCents(t, accountId) {
+  if (t.kind === "transfer" && t.counterAccountId === accountId &&
+      t.accountId !== accountId) {
+    const counter = accountById(t.counterAccountId);
+    const base = counter
+      ? toBaseCents(t.counterAmountCents ?? t.amountCents, counter.currency)
+      : null;
+    return base === null ? txBaseCents(t) : base;
+  }
+  const base = Math.abs(txBaseCents(t));
+  if (t.kind === "income") return base;
+  if (t.kind === "adjustment") return t.amountCents >= 0 ? base : -base;
+  return -base; // expense or transfer out
+}
+
+function registerDayHeader(g, accountId) {
+  let inCents = 0, outCents = 0;
+  for (const t of g.rows) {
+    const signed = registerSignedBaseCents(t, accountId);
+    if (signed >= 0) inCents += signed; else outCents += -signed;
+  }
+  const net = inCents - outCents;
+  const parts = [];
+  if (inCents) parts.push('<span class="pos">in +' + fmt(inCents) + "</span>");
+  if (outCents) parts.push('<span class="neg">out −' + fmt(outCents) + "</span>");
+  parts.push("net " + (net >= 0 ? "+" : "−") + fmt(Math.abs(net)));
+  return '<div class="day-group-header">' +
+    '<div><span class="day-title">' + esc(formatDayLabel(g.date)) +
+    '</span> <span class="meta">' + g.count +
+    (g.count === 1 ? " transaction" : " transactions") + "</span></div>" +
+    '<div class="day-totals">' + parts.join(" · ") + "</div></div>";
+}
+
+function renderRegister() {
+  const section = $("#tab-register");
+  if (!section || !section.classList.contains("active") || !state) return;
+  if (!accountById(registerAccountId)) {
+    registerAccountId = state.accounts.length ? state.accounts[0].id : null;
+  }
+  const account = accountById(registerAccountId);
+  // Account selector: grouped Cash / Credit / Bank, alphabetical,
+  // archived (Z…) accounts included.
+  const byName = (x, y) => x.name.localeCompare(y.name, undefined,
+    {sensitivity: "base", numeric: true});
+  const sel = $("#register-account");
+  sel.innerHTML = [["cash", "Cash"], ["credit", "Credit"], ["bank", "Bank"]]
+    .map(([type, label]) => {
+      const accounts = state.accounts.filter((a) => a.type === type)
+        .sort(byName);
+      return accounts.length
+        ? `<optgroup label="${label}">` + accounts.map((a) =>
+            `<option value="${a.id}">${esc(a.name)}</option>`).join("") +
+          "</optgroup>"
+        : "";
+    }).join("");
+  if (account) sel.value = String(account.id);
+  const mk = getSharedMonth();
+  txMonth = mk; // edit/delete act on the displayed month
+  const picker = $("#register-month");
+  if (picker && picker.value !== mk) picker.value = mk;
+  if (!account) {
+    $("#register-summary").innerHTML = "";
+    $("#register-list").innerHTML = '<p class="empty">No accounts yet.</p>';
+    return;
+  }
+  const {beginCents, endCents} =
+    accountBalancesForMonth(state.months, account, mk);
+  const txs = loadedTx(mk);
+  const rows = txs === null ? null : [...txs]
+    .filter((t) => t.accountId === account.id ||
+      t.counterAccountId === account.id)
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)) || b.id - a.id);
+  $("#register-summary").innerHTML =
+    `<div class="account-totals"><div><span class="day-title">${esc(account.name)}</span>
+     <span class="meta">${esc(account.type)} · ${esc(account.currency)} · ${esc(mk)}</span></div>
+     <div class="day-totals">Begin <span class="${beginCents < 0 ? "neg" : ""}">${fmt(beginCents, account.currency)}</span>
+     · End <span class="${endCents < 0 ? "neg" : ""}">${fmt(endCents, account.currency)}</span>
+     ${rows ? "· " + rows.length + (rows.length === 1 ? " transaction" : " transactions") : ""}</div></div>`;
+  if (txs === null) {
+    $("#register-list").innerHTML = '<p class="empty">Loading ' + esc(mk) + '…</p>';
+    loadMonth(mk).then(renderRegister)
+      .catch((e) => { $("#register-list").innerHTML =
+        monthLoadErrorHtml(mk, e); });
+    return;
+  }
+  const cachedMonth = monthCache.get(mk);
+  const awaiting = cachedMonth && cachedMonth.needsRefill &&
+    (monthAggregate(mk).count || 0) > txs.length;
+  $("#register-list").innerHTML = (awaiting
+    ? '<p class="error">' + esc(mk) + " was repaired and is awaiting " +
+      "refill: totals/balances are preserved, but the records are not " +
+      'in this file yet. Tell Muse "refill".</p>'
+    : "") + (groupTransactionsByDay(rows, txBaseCents)
+      .map((g) => '<div class="v2-day-card">' +
+        registerDayHeader(g, account.id) +
+        g.rows.map((t) => txRow(t, account.id)).join("") + "</div>")
+      .join("") ||
+    '<p class="empty">No transactions for ' + esc(account.name) +
+    " in " + esc(mk) + '.</p>');
+}
+
+function renderReports() {
+  const input = $("#report-month");
+  const mk = getSharedMonth();
+  if (input.value !== mk) input.value = mk;
+  if (loadedTx(mk) === null && mode !== "demo") {
+    $("#report-body").innerHTML = '<p class="empty">Loading ' + esc(mk) + '…</p>';
+    loadMonth(mk).then(renderReports)
+      .catch((e) => { $("#report-body").innerHTML =
+        monthLoadErrorHtml(mk, e); });
+    return;
+  }
+  const agg = monthAggregate(mk);
+  const income = agg.incomeBaseCents, expense = agg.expenseBaseCents;
+  const byCategory = agg.categoryExpenseBaseCents || {};
+  const byAccount = agg.accountFlowBaseCents || {};
+  // Hierarchical categories ("Food:Lunch") roll up to the parent, with
+  // subcategory detail listed under it.
+  const parents = {};
+  for (const [cat, v] of Object.entries(byCategory)) {
+    const parent = cat.split(":")[0];
+    const p = parents[parent] || (parents[parent] = {total: 0, subs: []});
+    p.total += v;
+    if (cat !== parent) p.subs.push([cat, v]);
+  }
+  const catRows = Object.entries(parents).sort((a, b) => b[1].total - a[1].total);
+  const maxCat = Math.max(1, ...catRows.map(([, p]) => p.total));
+  // Last 6 months summary from index aggregates only (no downloads).
+  const months = [];
+  const now = new Date();
+  for (let i = 5; i >= 0; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const key = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+    const a = monthAggregate(key);
+    months.push({key, mi: a.incomeBaseCents, me: a.expenseBaseCents});
+  }
+  $("#report-body").innerHTML = `
+    <div class="cards">
+      <div class="card"><div class="label">Spent</div><div class="value">${fmt(expense)}</div></div>
+      <div class="card"><div class="label">Income</div><div class="value">${fmt(income)}</div></div>
+      <div class="card"><div class="label">Saved</div>
+        <div class="value ${income - expense < 0 ? "neg" : "pos"}">${fmt(income - expense)}</div></div>
+    </div>
+    <div class="v2-card"><h2>Spending by category (${esc(mk)})</h2>
+    ${catRows.map(([cat, p]) => `<div class="cat-row">
+        <div class="cat-head"><span class="cat-name">${esc(cat)}</span>
+          <span class="cat-amount">${fmt(p.total)}</span></div>
+        <div class="bar-track"><div class="bar-fill" style="width:${(p.total / maxCat * 100).toFixed(1)}%"></div></div>
+        ${p.subs.length ? `<div class="cat-subs">${p.subs
+          .sort((a, b) => b[1] - a[1])
+          .map(([s, v]) => `<span class="cat-sub">${esc(s.slice(cat.length + 1))} ${fmt(v)}</span>`)
+          .join("")}</div>` : ""}
+      </div>`).join("")
+      || '<p class="empty">No expenses this month.</p>'}</div>
+    <div class="v2-card"><h2>By account (${esc(mk)}, base currency)</h2>
+    <table><tr><th>Account</th><th>In</th><th>Out</th><th>Net</th></tr>
+    ${Object.entries(byAccount).map(([id, v]) => {
+      const a = accountById(Number(id));
+      return `<tr><td>${esc(a ? a.name : id)}</td><td>${fmt(v.in)}</td>
+        <td>${fmt(v.out)}</td><td>${fmt(v.in - v.out)}</td></tr>`;
+    }).join("") || '<tr><td colspan="4">No activity</td></tr>'}
+    </table></div>
+    ${mk === monthKey(todayISO()) ? `<div class="v2-card">
+    <h2>Last 6 months</h2>
+    <table><tr><th>Month</th><th>Income</th><th>Spent</th><th>Saved</th></tr>
+    ${months.map((m) => `<tr><td>${m.key}</td><td>${fmt(m.mi)}</td>
+      <td>${fmt(m.me)}</td><td>${fmt(m.mi - m.me)}</td></tr>`).join("")}
+    </table></div>` : ""}`;
+}
+
+
+/* Cash Flow tab: cumulative balance area chart (Palm-style), inline
+   SVG, data from index aggregates only. */
+function renderCashFlow() {
+  const currentMk = monthKey(todayISO());
+  // Until the user picks a range, always follow the default
+  // (oldest month to now) so a range computed before data loaded
+  // cannot stick and leave a one-month flat chart.
+  if (!cfRangeTouched || !cfFrom || !cfTo) {
+    const d = cashFlowDefaultRange(state.months, currentMk);
+    cfFrom = d.fromMk; cfTo = d.toMk;
+  }
+  if (cfFrom > cfTo) [cfFrom, cfTo] = [cfTo, cfFrom];
+  const sel = $("#cf-account");
+  const selCurrent = sel.value;
+  sel.innerHTML = '<option value="">All Accounts</option>' + state.accounts
+    .map((a) => `<option value="${a.id}">${esc(a.name)} (${esc(a.currency)})</option>`).join("");
+  sel.value = cfAccountId || selCurrent || "";
+  cfAccountId = sel.value;
+  $("#cf-from").value = cfFrom;
+  $("#cf-to").value = cfTo;
+  const {points, currency, missingCurrencies} = cashFlowSeries(
+    state.accounts, state.months,
+    {accountId: cfAccountId, fromMk: cfFrom, toMk: cfTo,
+     baseCurrency: state.baseCurrency, rateLookup: rateToBase});
+  const account = cfAccountId ? accountById(Number(cfAccountId)) : null;
+  const start = points[0], end = points[points.length - 1];
+  const minP = points.reduce((m, p) => p.cents < m.cents ? p : m, points[0]);
+  const maxP = points.reduce((m, p) => p.cents > m.cents ? p : m, points[0]);
+  const change = end.cents - start.cents;
+  $("#cf-summary").innerHTML = `
+    <div class="cards">
+      <div class="card"><div class="label">Start · ${esc(start.label)}</div>
+        <div class="value ${start.cents < 0 ? "neg" : ""}">${fmt(start.cents, currency)}</div></div>
+      <div class="card"><div class="label">End · ${esc(end.label)}${cfTo === currentMk ? " (latest)" : ""}</div>
+        <div class="value ${end.cents < 0 ? "neg" : ""}">${fmt(end.cents, currency)}</div></div>
+      <div class="card"><div class="label">Change</div>
+        <div class="value ${change < 0 ? "neg" : "pos"}">${change >= 0 ? "+" : "−"}${fmt(Math.abs(change), currency)}</div>
+        <div class="sub">${account ? esc(account.name) + " · " + esc(currency)
+          : "All Accounts · net position in " + esc(currency)}</div></div>
+      <div class="card"><div class="label">Range</div>
+        <div class="value" style="font-size:1.05rem">${fmt(minP.cents, currency)} … ${fmt(maxP.cents, currency)}</div>
+        <div class="sub">low ${esc(minP.label)} · high ${esc(maxP.label)}</div></div>
+    </div>
+    ${missingCurrencies.length ? `<p class="error">Missing exchange rate for
+      ${missingCurrencies.map(esc).join(", ")} — those accounts are excluded.
+      Add rates in Settings.</p>` : ""}`;
+  $("#cf-chart").innerHTML = cashFlowSvg(points, currency);
+}
+
+function cashFlowSvg(points, currency) {
+  const W = 820, H = 380, L = 78, R = 14, T = 16, B = 42;
+  const iw = W - L - R, ih = H - T - B;
+  let lo = Math.min(0, ...points.map((p) => p.cents));
+  let hi = Math.max(0, ...points.map((p) => p.cents));
+  if (hi === lo) { hi += 10000; lo -= 10000; }
+  const pad = (hi - lo) * 0.06; hi += pad; lo -= pad;
+  const x = (i) => L + (points.length === 1 ? iw / 2
+    : i / (points.length - 1) * iw);
+  const y = (cents) => T + (hi - cents) / (hi - lo) * ih;
+  const y0 = y(0);
+  // Axis unit: thousand when amounts are large (Palm-style).
+  const maxAbsDollars = Math.max(Math.abs(lo), Math.abs(hi)) / 100;
+  const inThousands = maxAbsDollars >= 10000;
+  const axisVal = (cents) => {
+    const d = cents / 100;
+    const v = inThousands ? d / 1000 : d;
+    return (Math.round(v * 10) / 10).toLocaleString("en-HK",
+      {maximumFractionDigits: 1});
+  };
+  const ticks = [];
+  for (let i = 0; i <= 4; i++) {
+    const cents = lo + (hi - lo) * i / 4;
+    ticks.push(`<line x1="${L}" x2="${W - R}" y1="${y(cents)}" y2="${y(cents)}"
+        class="cf-grid"/>
+      <text x="${L - 8}" y="${y(cents) + 4}" text-anchor="end"
+        class="cf-axis">${axisVal(cents)}</text>`);
+  }
+  const line = points.map((p, i) =>
+    (i ? "L" : "M") + x(i).toFixed(1) + "," + y(p.cents).toFixed(1)).join(" ");
+  const area = line + ` L${x(points.length - 1).toFixed(1)},${y0.toFixed(1)}` +
+    ` L${x(0).toFixed(1)},${y0.toFixed(1)} Z`;
+  const labelIdx = new Set();
+  const nLabels = Math.min(6, points.length);
+  for (let i = 0; i < nLabels; i++)
+    labelIdx.add(Math.round(i * (points.length - 1) / Math.max(1, nLabels - 1)));
+  const xLabels = [...labelIdx].map((i) =>
+    `<text x="${x(i)}" y="${H - 14}" text-anchor="middle" class="cf-axis">${
+      esc(formatMonthLabel(points[i].mk))}</text>`).join("");
+  const dots = points.map((p, i) =>
+    `<circle cx="${x(i).toFixed(1)}" cy="${y(p.cents).toFixed(1)}" r="7"
+       class="cf-dot"><title>${esc(p.label)}: ${esc(fmt(p.cents, currency))}</title></circle>`).join("");
+  return `<p class="hint">Cumulative balance · Unit: ${
+      inThousands ? "thousand (" + esc(currency) + ")" : esc(currency)}
+      · tap/hover a point for its month and balance</p>
+    <svg viewBox="0 0 ${W} ${H}" class="cf-svg" role="img"
+      aria-label="Cash flow cumulative balance chart">
+      <defs><clipPath id="cf-below-zero">
+        <rect x="${L}" y="${y0}" width="${iw}" height="${Math.max(0, T + ih - y0)}"/>
+      </clipPath></defs>
+      ${ticks.join("")}
+      <path d="${area}" class="cf-area"/>
+      <path d="${area}" class="cf-area-neg" clip-path="url(#cf-below-zero)"/>
+      <path d="${line}" class="cf-line"/>
+      <line x1="${L}" x2="${W - R}" y1="${y0}" y2="${y0}" class="cf-zero"/>
+      ${dots}${xLabels}
+    </svg>`;
+}
+
+function recurringOccurrences(item, fromISO, toISO) {
+  const dates = [];
+  let d = new Date(item.nextDate + "T00:00:00");
+  const end = new Date(toISO + "T00:00:00");
+  let guard = 0;
+  while (d <= end && guard++ < 500) {
+    const iso = d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") +
+      "-" + String(d.getDate()).padStart(2,"0");
+    if (iso >= fromISO) dates.push(iso);
+    if (item.frequency === "weekly") d.setDate(d.getDate() + 7);
+    else if (item.frequency === "yearly") d.setFullYear(d.getFullYear() + 1);
+    else d.setMonth(d.getMonth() + 1);
+  }
+  return dates;
+}
+
+function renderForecast() {
+  const today = todayISO();
+  const now = new Date();
+  const agg = monthAggregate(monthKey(today));
+  const spentMTD = agg.expenseBaseCents, incomeMTD = agg.incomeBaseCents;
+  const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+  const pace = Math.round(spentMTD / now.getDate() * daysInMonth);
+  let net = 0;
+  for (const a of state.accounts) net += toBaseCents(a.balanceCents, a.currency) || 0;
+  const horizons = [30, 60, 90].map((days) => {
+    const end = new Date(now); end.setDate(end.getDate() + days);
+    const endISO = end.getFullYear() + "-" + String(end.getMonth()+1).padStart(2,"0") +
+      "-" + String(end.getDate()).padStart(2,"0");
+    let delta = 0;
+    for (const item of state.recurring) {
+      if (item.active === false) continue;
+      const base = toBaseCents(item.amountCents, item.currency) || 0;
+      const count = recurringOccurrences(item, today, endISO).length;
+      delta += (item.kind === "income" ? base : -base) * count;
+    }
+    return {days, delta, projected: net + delta};
+  });
+  $("#forecast-body").innerHTML = `
+    <div class="cards">
+      <div class="card"><div class="label">Month-end spend at current pace</div>
+        <div class="value">${fmt(pace)}</div>
+        <div class="sub">${fmt(spentMTD)} spent in ${now.getDate()} of ${daysInMonth} days</div></div>
+      ${horizons.map((h) => `<div class="card">
+        <div class="label">Net position in ${h.days} days (recurring only)</div>
+        <div class="value ${h.projected < 0 ? "neg" : ""}">${fmt(h.projected)}</div>
+        <div class="sub">${h.delta >= 0 ? "+" : "−"}${fmt(Math.abs(h.delta))} from recurring items</div></div>`).join("")}
+    </div>
+    <h2>Recurring items</h2>`;
+  const recurringRowsHtml = state.recurring.map((r) => {
+    const acc = accountById(r.accountId);
+    return swipeWrap(`<div class="row swipe-inner"><div class="grow">
+        <div class="title">${esc(r.name)}</div>
+        <div class="meta">${esc(r.kind)} · ${esc(r.frequency)} · next ${esc(r.nextDate)}
+          · ${esc(acc ? acc.name : "")} · ${esc(r.category || "")}
+          ${r.active === false ? " · paused" : ""}</div></div>
+      <div class="amount ${r.kind === "income" ? "pos" : "neg"}">
+        ${r.kind === "income" ? "+" : "−"}${fmt(r.amountCents, r.currency)}</div>
+    </div>`, "edit-recurring", "delete-recurring", r.id, r.name);
+  }).join("");
+  $("#recurring-list").innerHTML = recurringRowsHtml
+    ? '<div class="v2-card">' + recurringRowsHtml + "</div>"
+    : '<p class="empty">No recurring items. Add salary, rent, subscriptions…</p>';
+}
+
+function renderSettings() {
+  const sel = $("#base-currency");
+  sel.innerHTML = CURRENCIES.map((c) =>
+    `<option ${c === state.baseCurrency ? "selected" : ""}>${c}</option>`).join("");
+  const rateRowsHtml = state.exchangeRates
+    .slice().sort((a, b) => a.currency.localeCompare(b.currency))
+    .map((r) => swipeWrap(`<div class="row swipe-inner"><div class="grow">
+        <div class="title">1 ${esc(r.currency)} = ${r.rate} ${esc(r.baseCurrency)}</div>
+        <div class="meta">as of ${esc(r.asOfDate)}</div></div>
+    </div>`, "edit-rate", "delete-rate", r.id, r.currency + " rate")).join("");
+  $("#rate-list").innerHTML = rateRowsHtml
+    ? '<div class="v2-card">' + rateRowsHtml + "</div>"
+    : '<p class="empty">No rates yet.</p>';
+  const monthCount = Object.keys(state.months).length;
+  $("#storage-info").textContent = mode === "demo"
+    ? "Demo mode: data in this browser's localStorage only."
+    : "Drive: index " + CONFIG.DATA_FILE_NAME + " + " + monthCount +
+      " month file(s) (money-expense-tracker-YYYY-MM.json), loaded on demand" +
+      (driveMeta ? " · index version " + driveMeta.version : "");
+  $("#reload-btn").disabled = mode === "demo";
+}
+
+function renderAll() {
+  if (!state) return;
+  // Isolate each tab: one tab throwing must not leave later tabs blank.
+  for (const render of [renderOverview, renderTransactions, renderAccounts,
+      renderRegister, renderReports, renderCashFlow,
+      renderForecast, renderSettings]) {
+    try { render(); }
+    catch (e) { console.error(render.name, e); }
+  }
+}
+
+/* ---------------- forms ---------------- */
+
+/* fields: [{name,label,type,value,options,step,required,hint}] type:
+   text|number|date|month|select|textarea|checkbox ; datalist via list attr */
+function openForm(title, fields, onSubmit, onOpen) {
+  $("#form-title").textContent = title;
+  $("#form-error").textContent = "";
+  const fieldHtml = (f) => {
+    const attrs = ` data-field="${f.name}"${f.hidden ? " hidden" : ""}`;
+    if (f.type === "select") {
+      return `<label${attrs}>${esc(f.label)}<select name="${f.name}">
+        ${f.options.map((o) => {
+          const v = typeof o === "object" ? o.value : o;
+          const label = typeof o === "object" ? o.label : o;
+          return `<option value="${esc(v)}" ${String(v) === String(f.value) ? "selected" : ""}>${esc(label)}</option>`;
+        }).join("")}</select></label>`;
+    }
+    if (f.type === "checkbox") {
+      return `<label${attrs}><input type="checkbox" name="${f.name}" ${f.value ? "checked" : ""}>
+        ${esc(f.label)}</label>`;
+    }
+    if (f.type === "textarea") {
+      return `<label${attrs}>${esc(f.label)}<textarea name="${f.name}" rows="2">${esc(f.value || "")}</textarea></label>`;
+    }
+    return `<label${attrs}>${esc(f.label)}${f.hint ? ` <span class="hint">${esc(f.hint)}</span>` : ""}
+      <input name="${f.name}" type="${f.type || "text"}"
+        value="${esc(f.value ?? "")}" ${f.step ? `step="${f.step}"` : ""}
+        ${f.list ? `list="${f.list}"` : ""} ${f.required ? "required" : ""}></label>`;
+  };
+  // Consecutive fields sharing rowGroup render on one row.
+  let fieldsHtml = "";
+  for (let i = 0; i < fields.length; i++) {
+    const f = fields[i];
+    if (f.rowGroup) {
+      const group = [f];
+      while (i + 1 < fields.length && fields[i + 1].rowGroup === f.rowGroup) {
+        group.push(fields[++i]);
+      }
+      fieldsHtml += `<div class="form-row">${group.map(fieldHtml).join("")}</div>`;
+    } else fieldsHtml += fieldHtml(f);
+  }
+  $("#form-fields").innerHTML = fieldsHtml +
+    `<datalist id="category-list">${knownCategories().map((c) => `<option value="${esc(c)}">`).join("")}</datalist>`;
+  const dialog = $("#form-dialog");
+  const form = $("#form");
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const data = Object.fromEntries(new FormData(form).entries());
+    try {
+      await onSubmit(data);
+      dialog.close();
+    } catch (err) {
+      $("#form-error").textContent = err.message;
+    }
+  };
+  $("#form-cancel").onclick = () => dialog.close();
+  dialog.showModal();
+  if (onOpen) onOpen(form);
+}
+
+const accountOptions = (selected) => state.accounts.map((a) =>
+  ({value: a.id, label: a.name + " (" + a.currency + ")"}));
+const currencyOptions = () => CURRENCIES.slice();
+
+function txForm(existing) {
+  const t = existing || {kind: "expense", date: todayISO(), category: "Other",
+    accountId: state.accounts[0] && state.accounts[0].id};
+  const acc = accountById(t.accountId) || state.accounts[0];
+  const enteredCurrency = t.currency || (acc && acc.currency) ||
+    state.baseCurrency;
+  openForm(existing ? "Edit transaction" : "Add transaction", [
+    {name: "kind", label: "Type", type: "select", value: t.kind,
+     options: ["expense", "income", "transfer"], rowGroup: "type-date"},
+    {name: "date", label: "Date", type: "date", value: t.date, required: true,
+     rowGroup: "type-date"},
+    {name: "currency", label: "Currency", type: "select",
+     value: enteredCurrency, options: currencyOptions(),
+     rowGroup: "currency-amount"},
+    {name: "amount", label: "Amount", type: "number",
+     step: "0.01", required: true, rowGroup: "currency-amount",
+     value: t.originalAmountCents != null ? (t.originalAmountCents / 100) : ""},
+    {name: "rateToAccount", label: "Rate: 1 entered = ? account currency (blank = auto from rates)",
+     type: "number", step: "any",
+     hidden: enteredCurrency === state.baseCurrency,
+     value: t.rateToAccount && t.currency !== (acc && acc.currency) ? t.rateToAccount : ""},
+    {name: "accountId", label: "Account", type: "select",
+     value: t.accountId, options: accountOptions()},
+    {name: "counterAccountId", label: "To account",
+     type: "select", value: t.counterAccountId ?? "",
+     hidden: t.kind !== "transfer",
+     options: [{value: "", label: "—"}, ...accountOptions()]},
+    {name: "counterAmount", label: "Amount arriving in destination currency (blank = same)",
+     type: "number", step: "0.01", hidden: t.kind !== "transfer",
+     value: t.counterAmountCents != null ? t.counterAmountCents / 100 : ""},
+    {name: "category", label: "Category", value: t.category, list: "category-list"},
+    {name: "note", label: "Note", value: t.note || ""}
+  ], async (d) => {
+    const account = accountById(Number(d.accountId));
+    if (!account) throw new Error("Choose an account first (add one in Accounts).");
+    const originalAmountCents = parseMoney(d.amount);
+    if (!(originalAmountCents > 0)) throw new Error("Amount must be positive.");
+    const entered = d.currency;
+    let rateToAccount = parseFloat(d.rateToAccount);
+    if (!Number.isFinite(rateToAccount) || rateToAccount <= 0) {
+      if (entered === account.currency) rateToAccount = 1;
+      else {
+        const rIn = rateToBase(entered), rAcc = rateToBase(account.currency);
+        if (rIn === null || rAcc === null) {
+          throw new Error("No exchange rate for " + entered + " or " +
+            account.currency + " — enter a rate manually or add one in Settings.");
+        }
+        rateToAccount = rIn / rAcc;
+      }
+    }
+    const amountCents = Math.round(originalAmountCents * rateToAccount);
+    const rBase = rateToBase(entered);
+    const baseAmountCents = rBase === null
+      ? Math.round(amountCents * (rateToBase(account.currency) || 1))
+      : Math.round(originalAmountCents * rBase);
+    let counterAccountId = null, counterAmountCents = null;
+    if (d.kind === "transfer") {
+      counterAccountId = Number(d.counterAccountId) || null;
+      if (!counterAccountId || counterAccountId === account.id) {
+        throw new Error("Transfer needs a different destination account.");
+      }
+      counterAmountCents = d.counterAmount
+        ? parseMoney(d.counterAmount) : amountCents;
+      if (!(counterAmountCents > 0)) throw new Error("Destination amount must be positive.");
+    }
+    const record = {
+      id: existing ? existing.id : state.nextTransactionId,
+      accountId: account.id, kind: d.kind, amountCents,
+      originalAmountCents, currency: entered, rateToAccount,
+      rateToBase: rBase ?? 1, rateDate: d.date,
+      baseAmountCents, baseCurrency: state.baseCurrency,
+      counterAccountId, counterAmountCents,
+      category: d.category || "Other", date: d.date, note: d.note || ""
+    };
+    // Load the destination month (and the source month on a cross-month
+    // edit) before mutating, so saving never clobbers unloaded records.
+    const targetMonth = monthKeyOf(record.date);
+    const sourceMonth = existing ? monthKeyOf(existing.date) : targetMonth;
+    await ensureMonths([sourceMonth, targetMonth]);
+    const monthsTx = {};
+    for (const mk of [sourceMonth, targetMonth]) {
+      monthsTx[mk] = monthCache.get(mk).transactions;
+    }
+    const affected = moveTransaction(monthsTx, record);
+    rememberCategory(record.category);
+    if (!existing) state.nextTransactionId++;
+    setSharedMonth(targetMonth);
+    persist(affected);
+  }, (form) => {
+    // Don't autofocus the first field: showModal() focuses it natively,
+    // which highlights Type and pops the keyboard. Park focus on the
+    // dialog itself instead (add + edit share this form).
+    const dialog = $("#form-dialog");
+    dialog.tabIndex = -1;
+    dialog.focus({preventScroll: true});
+    const show = (name, visible) => {
+      const el = form.querySelector(`[data-field="${name}"]`);
+      if (el) el.hidden = !visible;
+    };
+    const kindEl = form.elements.namedItem("kind");
+    const currencyEl = form.elements.namedItem("currency");
+    const sync = () => {
+      // Rate only for non-base (non-HKD) entered currency; destination
+      // fields only for transfers.
+      show("rateToAccount", currencyEl.value !== state.baseCurrency);
+      const isTransfer = kindEl.value === "transfer";
+      show("counterAccountId", isTransfer);
+      show("counterAmount", isTransfer);
+    };
+    kindEl.addEventListener("change", sync);
+    currencyEl.addEventListener("change", sync);
+    sync();
+  });
+}
+
+function accountForm(existing) {
+  const a = existing || {type: "bank", currency: state.baseCurrency,
+    openingBalanceCents: 0};
+  openForm(existing ? "Edit account" : "Add account", [
+    {name: "name", label: "Name", value: a.name || "", required: true},
+    {name: "type", label: "Type", type: "select", value: a.type,
+     options: ["cash", "bank", "credit"]},
+    {name: "currency", label: "Currency", type: "select", value: a.currency,
+     options: currencyOptions()},
+    {name: "opening", label: "Opening balance (credit: negative = amount owed)",
+     type: "number", step: "0.01", value: (a.openingBalanceCents || 0) / 100},
+    {name: "creditLimit", label: "Credit limit (optional)", type: "number",
+     step: "0.01", value: a.creditLimitCents != null ? a.creditLimitCents / 100 : ""},
+    {name: "statementDay", label: "Statement day 1–31 (optional)", type: "number",
+     value: a.statementDay ?? ""},
+    {name: "dueDay", label: "Payment due day 1–31 (optional)", type: "number",
+     value: a.dueDay ?? ""}
+  ], (d) => {
+    if (!d.name.trim()) throw new Error("Name is required.");
+    const day = (v) => {
+      const n = parseInt(v, 10);
+      return Number.isInteger(n) && n >= 1 && n <= 31 ? n : null;
+    };
+    const record = {
+      id: existing ? existing.id : nextId(state.accounts),
+      name: d.name.trim(), type: d.type, currency: d.currency,
+      openingBalanceCents: parseMoney(d.opening) || 0,
+      balanceCents: 0,
+      creditLimitCents: d.creditLimit ? parseMoney(d.creditLimit) : null,
+      statementDay: day(d.statementDay), dueDay: day(d.dueDay),
+      lastReconciledDate: existing ? existing.lastReconciledDate : null
+    };
+    if (existing) Object.assign(existing, record);
+    else state.accounts.push(record);
+    persist();
+  });
+}
+
+function reconcileForm(account) {
+  openForm("Balance " + account.name, [
+    {name: "statement", label: "Statement balance in " + account.currency +
+       " (credit: negative = owed; app shows " +
+       fmt(account.balanceCents, account.currency) + ")",
+     type: "number", step: "0.01", required: true,
+     value: account.balanceCents / 100},
+    {name: "date", label: "Date", type: "date", value: todayISO(), required: true}
+  ], async (d) => {
+    const statementCents = parseMoney(d.statement);
+    if (!Number.isFinite(statementCents)) throw new Error("Enter the statement balance.");
+    const diff = statementCents - account.balanceCents;
+    account.lastReconciledDate = d.date;
+    if (diff !== 0) {
+      const mk = monthKeyOf(d.date);
+      await loadMonth(mk);
+      monthCache.get(mk).transactions.push({
+        id: state.nextTransactionId++, accountId: account.id,
+        kind: "adjustment", amountCents: diff, // signed
+        originalAmountCents: Math.abs(diff), currency: account.currency,
+        rateToAccount: 1, rateToBase: rateToBase(account.currency) ?? 1,
+        rateDate: d.date,
+        baseAmountCents: Math.abs(toBaseCents(diff, account.currency) ?? diff),
+        baseCurrency: state.baseCurrency,
+        counterAccountId: null, counterAmountCents: null,
+        category: "Reconciliation", date: d.date,
+        note: "Balancing adjustment to statement " + fmt(statementCents, account.currency)
+      });
+      persist([mk]);
+    } else {
+      persist();
+    }
+  });
+}
+
+function recurringForm(existing) {
+  const r = existing || {kind: "expense", frequency: "monthly",
+    currency: state.baseCurrency, nextDate: todayISO(), category: "Other",
+    accountId: state.accounts[0] && state.accounts[0].id, active: true};
+  openForm(existing ? "Edit recurring item" : "Add recurring item", [
+    {name: "name", label: "Name", value: r.name || "", required: true},
+    {name: "kind", label: "Type", type: "select", value: r.kind,
+     options: ["expense", "income"]},
+    {name: "amount", label: "Amount", type: "number", step: "0.01",
+     required: true, value: r.amountCents ? r.amountCents / 100 : ""},
+    {name: "currency", label: "Currency", type: "select", value: r.currency,
+     options: currencyOptions()},
+    {name: "accountId", label: "Account", type: "select", value: r.accountId,
+     options: accountOptions()},
+    {name: "category", label: "Category", value: r.category, list: "category-list"},
+    {name: "frequency", label: "Frequency", type: "select", value: r.frequency,
+     options: ["weekly", "monthly", "yearly"]},
+    {name: "nextDate", label: "Next date", type: "date", value: r.nextDate, required: true},
+    {name: "active", label: "Active", type: "checkbox", value: r.active !== false}
+  ], (d) => {
+    const amountCents = parseMoney(d.amount);
+    if (!(amountCents > 0)) throw new Error("Amount must be positive.");
+    const record = {
+      id: existing ? existing.id : nextId(state.recurring),
+      name: d.name.trim(), kind: d.kind, amountCents, currency: d.currency,
+      accountId: Number(d.accountId), category: d.category || "Other",
+      frequency: d.frequency, nextDate: d.nextDate, active: !!d.active
+    };
+    if (existing) Object.assign(existing, record);
+    else state.recurring.push(record);
+    persist();
+  });
+}
+
+/* Latest rate from XE (xe.com currency converter). The converter
+   page shows e.g. "1.00 GBP = 10.02292410 HKD" (mid-market rate).
+   Browsers usually cannot read xe.com cross-origin (CORS / bot
+   protection), so the button tries a direct fetch+parse first and,
+   on any failure, opens the XE converter for the pair in a new tab
+   for the rate to be copied in manually. No other rate source is
+   substituted. The form is never auto-saved. */
+function xeConverterUrl(from, to) {
+  if (!/^[A-Z]{3}$/.test(from) || !/^[A-Z]{3}$/.test(to)) return null;
+  return "https://www.xe.com/currencyconverter/convert/?Amount=1" +
+    "&From=" + from + "&To=" + to;
+}
+function parseXeRate(text, from, to) {
+  if (!text) return null;
+  const plain = String(text).replace(/<[^>]*>/g, " ")
+    .replace(/&nbsp;/gi, " ").replace(/\s+/g, " ");
+  const m = plain.match(new RegExp(
+    "1(?:\\.0+)?\\s*" + from + "\\s*=\\s*([0-9][0-9,]*\\.?[0-9]*)\\s*" + to));
+  if (!m) return null;
+  const rate = parseFloat(m[1].replace(/,/g, ""));
+  return rate > 0 ? rate : null;
+}
+async function fetchXeRate(from, to) {
+  const url = xeConverterUrl(from, to);
+  if (!url) throw new Error("Invalid currency code.");
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const resp = await fetch(url, {signal: ctrl.signal});
+    if (!resp.ok) throw new Error("XE returned " + resp.status);
+    const rate = parseXeRate(await resp.text(), from, to);
+    if (!rate) throw new Error("Rate not found on XE page.");
+    return rate;
+  } finally { clearTimeout(timer); }
+}
+
+function rateForm(existingRate) {
+  openForm("Add / update exchange rate", [
+    {name: "currency", label: "Foreign currency", type: "select",
+     value: existingRate ? existingRate.currency : "USD",
+     options: currencyOptions()},
+    {name: "rate", label: "1 unit = ? " + state.baseCurrency, type: "number",
+     step: "any", required: true,
+     value: existingRate ? existingRate.rate : ""},
+    {name: "asOfDate", label: "As of date", type: "date",
+     value: existingRate ? existingRate.asOfDate : todayISO(),
+     required: true}
+  ], (d) => {
+    const rate = parseFloat(d.rate);
+    if (!(rate > 0)) throw new Error("Rate must be positive.");
+    if (d.currency === state.baseCurrency) {
+      throw new Error("Base currency rate is always 1.");
+    }
+    const existing = state.exchangeRates.find((r) =>
+      r.currency === d.currency && r.baseCurrency === state.baseCurrency &&
+      r.asOfDate === d.asOfDate);
+    if (existing) existing.rate = rate;
+    else state.exchangeRates.push({
+      id: nextId(state.exchangeRates), currency: d.currency,
+      baseCurrency: state.baseCurrency, rate, asOfDate: d.asOfDate});
+    persist();
+  }, (form) => {
+    // "Get latest from XE" beside the rate field.
+    const currencyEl = form.querySelector('[name="currency"]');
+    const rateEl = form.querySelector('[name="rate"]');
+    const dateEl = form.querySelector('[name="asOfDate"]');
+    const row = document.createElement("div");
+    row.className = "xe-row";
+    row.innerHTML = '<button type="button" id="xe-rate-btn">' +
+      "Get latest from XE</button>" +
+      '<span class="hint" id="xe-rate-msg" role="status"></span>';
+    rateEl.closest("label").after(row);
+    const btn = row.querySelector("#xe-rate-btn");
+    const msg = row.querySelector("#xe-rate-msg");
+    const refreshDisabled = () => {
+      const isBase = currencyEl.value === state.baseCurrency;
+      btn.disabled = isBase;
+      if (isBase) {
+        msg.textContent = state.baseCurrency +
+          " is the base currency; its rate is always 1.";
+      } else if (msg.dataset.state !== "done") msg.textContent = "";
+    };
+    currencyEl.addEventListener("change", () => {
+      delete msg.dataset.state; refreshDisabled();
+    });
+    refreshDisabled();
+    btn.onclick = async () => {
+      const from = currencyEl.value, to = state.baseCurrency;
+      const url = xeConverterUrl(from, to);
+      if (!url) { msg.textContent = "Invalid currency code."; return; }
+      // Pre-open a tab synchronously (popup blockers reject
+      // window.open after an async fetch); close it if the direct
+      // fetch works, otherwise point it at the XE converter.
+      let tab = null;
+      try { tab = window.open("about:blank", "_blank"); } catch (e) { /* ignore */ }
+      btn.disabled = true;
+      const label = btn.textContent;
+      btn.textContent = "Getting latest…";
+      msg.textContent = "";
+      try {
+        const rate = await fetchXeRate(from, to);
+        if (tab) tab.close();
+        rateEl.value = String(rate);
+        dateEl.value = todayISO();
+        msg.dataset.state = "done";
+        msg.textContent = "Latest XE mid-market rate filled " +
+          "(1 " + from + " = " + rate + " " + to +
+          "). Review, then Save.";
+      } catch (err) {
+        // XE blocks direct reading from this origin: open its
+        // converter for this pair and let the rate be copied in.
+        if (tab) { try { tab.location.href = url; } catch (e) { tab = null; } }
+        msg.innerHTML = "XE blocks direct reading here, so its " +
+          "converter was " + (tab ? "opened in a new tab" :
+            'blocked as a popup — <a href="' + url +
+            '" target="_blank" rel="noopener">open it here</a>') +
+          ": copy the \"1 " + from + " = … " + to +
+          "\" mid-market rate into the rate field.";
+      } finally {
+        btn.textContent = label;
+        refreshDisabled();
+      }
+    };
+  });
+}
+
+/* ---------------- CSV import ----------------
+   Old records may arrive as CSV from another app/bank. Import appends to
+   current data (never wipes), creates missing accounts, and skips exact
+   duplicates. Headers are auto-detected in English or Chinese. */
+/* csv-import:start (pure helpers, unit-tested under node) */
+
+function parseCSV(text) {
+  const src = String(text ?? "").replace(/^\uFEFF/, "");
+  // Detect delimiter from the first line (outside quotes): , ; or tab.
+  let delim = ",", best = -1;
+  const firstLine = src.split(/\r\n|\r|\n/, 1)[0] || "";
+  for (const cand of [",", ";", "\t"]) {
+    let count = 0, inQ = false;
+    for (const ch of firstLine) {
+      if (ch === '"') inQ = !inQ;
+      else if (ch === cand && !inQ) count++;
+    }
+    if (count > best) { best = count; delim = cand; }
+  }
+  const rows = [];
+  let row = [], field = "", inQuotes = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') { field += '"'; i++; }
+        else inQuotes = false;
+      } else field += ch;
+    } else if (ch === '"' && field === "") {
+      inQuotes = true;
+    } else if (ch === delim) {
+      row.push(field); field = "";
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && src[i + 1] === "\n") i++;
+      row.push(field); field = "";
+      rows.push(row); row = [];
+    } else field += ch;
+  }
+  if (field !== "" || row.length) { row.push(field); rows.push(row); }
+  return rows.filter((r) => r.some((c) => String(c).trim() !== ""));
+}
+
+const CSV_HEADER_ALIASES = {
+  date: ["date", "transactiondate", "txndate", "日期", "交易日期", "記賬日期", "记账日期"],
+  amount: ["amount", "value", "total", "金額", "金额", "交易金額", "交易金额", "總額", "总额"],
+  expenseAmount: ["expense", "expenseamount", "支出", "支出金額", "支出金额", "花費", "花费"],
+  incomeAmount: ["income", "incomeamount", "收入", "收入金額", "收入金额"],
+  debit: ["debit", "withdrawal", "moneyout", "借方", "支出款項", "提款", "扣賬", "扣账"],
+  credit: ["credit", "deposit", "moneyin", "貸方", "贷方", "存入", "入賬", "入账", "存款"],
+  category: ["category", "分類", "分类", "類別", "类别"],
+  account: ["account", "accountname", "賬戶", "帐户", "帳戶", "账户", "戶口", "户头", "戶頭"],
+  counterAccount: ["toaccount", "destinationaccount", "counteraccount",
+    "對方賬戶", "对方账户", "轉入賬戶", "转入账户", "目標賬戶", "目标账户"],
+  note: ["note", "notes", "description", "memo", "remark", "remarks",
+    "備註", "备注", "描述", "說明", "说明", "摘要", "詳情", "详情"],
+  payee: ["payee", "merchant", "商戶", "商户", "收款人", "付款人"],
+  type: ["type", "kind", "transactiontype", "類型", "类型", "種類", "种类",
+    "收支類型", "收支类型", "交易類型", "交易类型"],
+  currency: ["currency", "貨幣", "货币", "幣種", "币种"],
+  scheduled: ["scheduled", "schedule", "定期", "排程"]
+};
+
+function normalizeCsvHeader(h) {
+  return String(h ?? "").replace(/^\uFEFF/, "").trim().toLowerCase()
+    .replace(/[\s_\-./()（）:：]+/g, "");
+}
+
+/* Returns {field: columnIndex} or throws listing the headers found. */
+function detectCsvColumns(headerRow) {
+  const cols = {};
+  headerRow.forEach((h, i) => {
+    const norm = normalizeCsvHeader(h);
+    if (!norm) return;
+    for (const [field, aliases] of Object.entries(CSV_HEADER_ALIASES)) {
+      if (cols[field] === undefined && aliases.includes(norm)) {
+        cols[field] = i;
+        break;
+      }
+    }
+  });
+  const hasAmount = ["amount", "expenseAmount", "incomeAmount", "debit", "credit"]
+    .some((f) => cols[f] !== undefined);
+  if (cols.date === undefined || !hasAmount) {
+    throw new Error("Unrecognized CSV headers: " +
+      headerRow.map((h) => String(h).trim()).filter(Boolean).join(" | ") +
+      ". Need at least a date column (date/日期) and an amount column " +
+      "(amount/金額, or 支出/收入, or debit/credit).");
+  }
+  return cols;
+}
+
+/* Signed cents or null. Handles $/HK$/codes, commas, (1,234.50), 1234- . */
+function parseCsvAmount(cell) {
+  let s = String(cell ?? "").trim()
+    .replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+    .replace(/．/g, ".").replace(/，/g, ",");
+  if (!s || s === "-" || s === "—") return null;
+  let negative = false;
+  if (/^\(.*\)$/.test(s)) { negative = true; s = s.slice(1, -1); }
+  if (/-\s*$/.test(s)) { negative = true; s = s.replace(/-\s*$/, ""); }
+  s = s.replace(/^(HK\$|US\$|AU\$|NT\$|RMB|CNY|HKD|USD|JPY|EUR|GBP|[$€£¥￥])\s*/i, "")
+       .replace(/\s*(HKD|USD|CNY|JPY|EUR|GBP|AUD|CAD|SGD|TWD|KRW|THB|元|圓|円)$/i, "")
+       .replace(/,/g, "").replace(/\s+/g, "");
+  if (/^-/.test(s)) { negative = true; s = s.slice(1); }
+  if (/^\+/.test(s)) s = s.slice(1);
+  if (!/^\d*(\.\d*)?$/.test(s) || s === "" || s === ".") return null;
+  const cents = Math.round(parseFloat(s) * 100);
+  return negative ? -cents : cents;
+}
+
+/* YYYY-MM-DD / YYYY/MM/DD / DD/MM/YYYY / DD-MM-YYYY (+ optional time) -> ISO. */
+function parseCsvDate(cell) {
+  const s = String(cell ?? "").trim();
+  const m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/) ||
+            s.match(/^(\d{4})(\d{2})(\d{2})(?:\D|$)/);
+  let y, mo, d;
+  if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; }
+  else {
+    const m2 = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4}|\d{2})(?:\D|$)/);
+    if (!m2) return null;
+    d = +m2[1]; mo = +m2[2]; y = +m2[3];
+    if (y < 100) y += 2000;
+  }
+  if (y < 1900 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 ||
+      dt.getUTCDate() !== d) return null;
+  return y + "-" + String(mo).padStart(2, "0") + "-" + String(d).padStart(2, "0");
+}
+
+function parseCsvKind(cell) {
+  const s = String(cell ?? "").trim().toLowerCase();
+  if (!s) return null;
+  // Legacy export vocabulary (e.g. Transactions_*.csv): "Transfer Out" is
+  // an expense, "Withdrawal" is income, and a transfer is two rows —
+  // "Transfer" (+amount into Account, Category "[source]") paired with
+  // "Transfer In" (-amount out of Account, Category "[destination]").
+  if (s === "transfer out") return "expense";
+  if (s === "withdrawal") return "income";
+  if (s === "transfer in") return "transfer-leg";
+  if (["expense", "exp", "debit", "out", "支出", "消費", "消费", "花費", "花费"].includes(s)) return "expense";
+  if (["income", "inc", "credit", "in", "收入", "入賬", "入账", "存入"].includes(s)) return "income";
+  if (["transfer", "轉賬", "转帐", "轉帳", "转账", "轉移", "转移", "調撥", "调拨"].includes(s)) return "transfer";
+  return "unknown";
+}
+
+/* Account type/currency inference for legacy account names, used only
+   when an import creates the account: "Cash" is cash, names containing
+   Taiwan hold TWD cash, and card-style suffixed names are credit
+   cards. Anything else defaults to a bank account. */
+function inferLegacyAccount(name, baseCurrency) {
+  const n = String(name || "").trim();
+  if (/taiwan/i.test(n)) return {type: "cash", currency: "TWD"};
+  if (/^cash$/i.test(n)) return {type: "cash", currency: baseCurrency};
+  if (/^zv\./i.test(n) || /\.(m|v)$/i.test(n))
+    return {type: "credit", currency: baseCurrency};
+  return {type: "bank", currency: baseCurrency};
+}
+
+function parseCsvCurrency(cell) {
+  const s = String(cell ?? "").trim().toUpperCase();
+  if (!s) return null;
+  if (s === "HK$" || s === "港幣" || s === "港币") return "HKD";
+  if (s === "US$" || s === "美元") return "USD";
+  if (s === "RMB" || s === "人民幣" || s === "人民币") return "CNY";
+  if (s === "日圓" || s === "日元" || s === "円") return "JPY";
+  const code = s.match(/[A-Z]{3}/);
+  return code ? code[0] : null;
+}
+
+/* Month keys touched by CSV rows (parseable dates), so monthly storage
+   only loads/saves those months. */
+function csvAffectedMonths(rows) {
+  if (!rows.length) return [];
+  const cols = detectCsvColumns(rows[0]);
+  const months = new Set();
+  for (const row of rows.slice(1)) {
+    const date = parseCsvDate(String(row[cols.date] ?? "").trim());
+    if (date) months.add(date.slice(0, 7));
+  }
+  return [...months].sort();
+}
+
+/* Append CSV rows to `data` (mutated). Returns summary counts.
+   rateLookup(currency) -> base-per-unit rate or null (1 for base).
+   allocateId() supplies transaction ids; defaults to max+1 in `data`. */
+function importCsvRows(data, rows, rateLookup, allocateId) {
+  if (!rows.length) throw new Error("CSV file is empty.");
+  const cols = detectCsvColumns(rows[0]);
+  const summary = {imported: 0, skippedDuplicates: 0, skippedZero: 0,
+    skippedTransferLegs: 0, failed: 0, createdAccounts: []};
+  const cell = (row, field) =>
+    cols[field] === undefined ? "" : String(row[cols[field]] ?? "").trim();
+
+  const findOrCreateAccount = (name, currency) => {
+    const clean = (name || "").trim() || "Imported";
+    let acc = data.accounts.find((a) =>
+      a.name.trim().toLowerCase() === clean.toLowerCase());
+    if (!acc) {
+      const inferred = inferLegacyAccount(clean, data.baseCurrency);
+      acc = {id: nextId(data.accounts), name: clean, type: inferred.type,
+        currency: currency || inferred.currency, openingBalanceCents: 0,
+        balanceCents: 0, creditLimitCents: null, statementDay: null,
+        dueDay: null, lastReconciledDate: null};
+      data.accounts.push(acc);
+      summary.createdAccounts.push(clean);
+    }
+    return acc;
+  };
+
+  // Legacy transfer pairing: index "Transfer In" legs by
+  // date|source|destination so the matching "Transfer" row can recover
+  // the source-side amount (differs from the destination amount when
+  // the two accounts use different currencies).
+  const bracketName = (s) => {
+    const m = String(s || "").trim().match(/^\[(.+)\]$/);
+    return m ? m[1].trim() : null;
+  };
+  const transferLegs = new Map();
+  for (const row of rows.slice(1)) {
+    if (parseCsvKind(cell(row, "type")) !== "transfer-leg") continue;
+    const dest = bracketName(cell(row, "category"));
+    const date = parseCsvDate(cell(row, "date"));
+    const amt = parseCsvAmount(cell(row, "amount"));
+    if (!dest || !date || amt === null) continue;
+    const key = [date, cell(row, "account").toLowerCase(),
+      dest.toLowerCase()].join("|");
+    if (!transferLegs.has(key)) transferLegs.set(key, []);
+    transferLegs.get(key).push(Math.abs(amt));
+  }
+
+  const dupKey = (date, accountId, amountCents, category, note) =>
+    [date, accountId, amountCents, category, note].join("|");
+  // Multiset dedupe: identical rows can be legitimate repeats (two same
+  // lunches), so a row is a duplicate only beyond the count already held.
+  const seen = new Map();
+  for (const t of data.transactions) {
+    const k = dupKey(t.date, t.accountId, t.amountCents, t.category, t.note || "");
+    seen.set(k, (seen.get(k) || 0) + 1);
+  }
+  const rowSeen = new Map();
+  const isDuplicate = (key) => {
+    const n = (rowSeen.get(key) || 0) + 1;
+    rowSeen.set(key, n);
+    return n <= (seen.get(key) || 0);
+  };
+
+  for (const row of rows.slice(1)) {
+    try {
+      const date = parseCsvDate(cell(row, "date"));
+      if (!date) { summary.failed++; continue; }
+
+      // Resolve kind + signed amount from whichever columns exist.
+      let kind = parseCsvKind(cell(row, "type"));
+      if (kind === "unknown") { summary.failed++; continue; }
+      if (kind === "transfer-leg") { summary.skippedTransferLegs++; continue; }
+      let signed = null;
+      const debit = parseCsvAmount(cell(row, "debit"));
+      const credit = parseCsvAmount(cell(row, "credit"));
+      const expCol = parseCsvAmount(cell(row, "expenseAmount"));
+      const incCol = parseCsvAmount(cell(row, "incomeAmount"));
+      if (debit !== null && debit !== 0) { signed = -Math.abs(debit); kind = kind || "expense"; }
+      else if (credit !== null && credit !== 0) { signed = Math.abs(credit); kind = kind || "income"; }
+      else if (expCol !== null && expCol !== 0) { signed = -Math.abs(expCol); kind = kind || "expense"; }
+      else if (incCol !== null && incCol !== 0) { signed = Math.abs(incCol); kind = kind || "income"; }
+      else {
+        signed = parseCsvAmount(cell(row, "amount"));
+        if (signed === null) { summary.failed++; continue; }
+        if (signed === 0) { summary.skippedZero++; continue; }
+        kind = kind || (signed < 0 ? "expense" : "income");
+      }
+      if (signed === null) { summary.failed++; continue; }
+      if (signed === 0) { summary.skippedZero++; continue; }
+      const originalAmountCents = Math.abs(signed);
+
+      const rowCurrency = parseCsvCurrency(cell(row, "currency"));
+      const note = cell(row, "note").replace(/\\n/g, "\n");
+      const scheduled = cell(row, "scheduled") || null;
+      // Category may be hierarchical ("Food:Lunch"); kept verbatim,
+      // reports roll subcategories up to the part before ":".
+      let category = cell(row, "category") || "Other";
+
+      // Legacy transfer row: Account is the destination (+amount in its
+      // currency), Category "[source]" names the source account. The
+      // paired "Transfer In" leg carries the source-side amount.
+      const legacySource = kind === "transfer" ? bracketName(category) : null;
+      if (legacySource) {
+        const dest = findOrCreateAccount(cell(row, "account"), rowCurrency);
+        const source = findOrCreateAccount(legacySource, null);
+        if (source.id === dest.id) { summary.failed++; continue; }
+        const legKey = [date, legacySource.toLowerCase(),
+          dest.name.toLowerCase()].join("|");
+        const legs = transferLegs.get(legKey) || [];
+        const sourceAmountCents = legs.length ? legs.shift()
+          : (source.currency === dest.currency ? originalAmountCents : null);
+        if (sourceAmountCents === null) { summary.failed++; continue; }
+        category = "Transfer";
+        const key = dupKey(date, source.id, sourceAmountCents, category, note);
+        if (isDuplicate(key)) { summary.skippedDuplicates++; continue; }
+        const rBase = rateLookup(source.currency);
+        data.transactions.push({
+          id: allocateId ? allocateId() : nextId(data.transactions),
+          accountId: source.id, kind,
+          amountCents: sourceAmountCents,
+          originalAmountCents: sourceAmountCents,
+          currency: source.currency, rateToAccount: 1,
+          rateToBase: rBase ?? 1, rateDate: date,
+          baseAmountCents: Math.round(sourceAmountCents * (rBase ?? 1)),
+          baseCurrency: data.baseCurrency,
+          counterAccountId: dest.id,
+          counterAmountCents: originalAmountCents,
+          category, date, note, scheduled
+        });
+        summary.imported++;
+        continue;
+      }
+
+      const account = findOrCreateAccount(cell(row, "account"), rowCurrency);
+      const entered = rowCurrency || account.currency;
+
+      // Convert entered -> account currency using stored rates if needed.
+      let rateToAccount = 1;
+      if (entered !== account.currency) {
+        const rIn = rateLookup(entered), rAcc = rateLookup(account.currency);
+        if (rIn === null || rAcc === null) { summary.failed++; continue; }
+        rateToAccount = rIn / rAcc;
+      }
+      const amountCents = Math.round(originalAmountCents * rateToAccount);
+      const rBase = rateLookup(entered);
+      const baseAmountCents = rBase !== null
+        ? Math.round(originalAmountCents * rBase)
+        : Math.round(amountCents * (rateLookup(account.currency) ?? 1));
+
+      let counterAccountId = null, counterAmountCents = null;
+      if (kind === "transfer") {
+        const counterName = cell(row, "counterAccount");
+        if (!counterName ||
+            counterName.toLowerCase() === account.name.toLowerCase()) {
+          summary.failed++; continue;
+        }
+        const counter = findOrCreateAccount(counterName, entered);
+        counterAccountId = counter.id;
+        if (counter.currency === entered) counterAmountCents = originalAmountCents;
+        else if (counter.currency === account.currency) counterAmountCents = amountCents;
+        else {
+          const rCounter = rateLookup(counter.currency);
+          if (rBase === null || rCounter === null) { summary.failed++; continue; }
+          counterAmountCents = Math.round(baseAmountCents / rCounter);
+        }
+      }
+
+      const key = dupKey(date, account.id, amountCents, category, note);
+      if (isDuplicate(key)) { summary.skippedDuplicates++; continue; }
+
+      data.transactions.push({
+        id: allocateId ? allocateId() : nextId(data.transactions),
+        accountId: account.id, kind,
+        amountCents, originalAmountCents, currency: entered, rateToAccount,
+        rateToBase: rBase ?? 1, rateDate: date, baseAmountCents,
+        baseCurrency: data.baseCurrency, counterAccountId, counterAmountCents,
+        category, date, note, scheduled
+      });
+      summary.imported++;
+    } catch {
+      summary.failed++;
+    }
+  }
+  return summary;
+}
+/* csv-import:end */
+
+async function importCsvText(text) {
+  const rows = parseCSV(text);
+  const affected = csvAffectedMonths(rows);
+  // Load only the months the CSV touches (for dedupe); other months are
+  // neither downloaded nor rewritten.
+  await ensureMonths(affected);
+  const working = {
+    baseCurrency: state.baseCurrency,
+    accounts: state.accounts,
+    transactions: affected.flatMap((mk) => monthCache.get(mk).transactions)
+  };
+  const summary = importCsvRows(working, rows, rateToBase,
+    () => state.nextTransactionId++);
+  for (const t of working.transactions) rememberCategory(t.category);
+  const byMonth = groupTransactionsByMonth(working.transactions);
+  const changed = [];
+  for (const mk of affected) {
+    const txs = byMonth[mk] || [];
+    if (txs.length !== monthCache.get(mk).transactions.length) changed.push(mk);
+    monthCache.get(mk).transactions = txs;
+  }
+  persist(changed);
+  const lines = [
+    "CSV import finished:",
+    "Imported: " + summary.imported,
+    "Skipped duplicates: " + summary.skippedDuplicates,
+    "Skipped zero-amount rows: " + summary.skippedZero,
+    "Skipped paired transfer legs: " + summary.skippedTransferLegs,
+    "Failed rows: " + summary.failed
+  ];
+  if (summary.createdAccounts.length) {
+    lines.push("Created accounts: " + summary.createdAccounts.join(", "));
+  }
+  alert(lines.join("\n"));
+  setStatus("CSV imported: " + summary.imported + " records");
+}
+
+/* JSON import replaces everything: split into monthly files, empty any
+   month files the import no longer has, then save the new index. */
+async function replaceAllData(raw) {
+  const {index, monthsTx} = splitCombinedData(raw);
+  const oldMonths = {...state.months};
+  state = normalizeIndex(index);
+  for (const [mk, entry] of Object.entries(oldMonths)) {
+    if (!monthsTx[mk] && entry.fileId) {
+      // Month dropped by the import: keep an empty file + zeroed entry
+      // in cache so persist() empties it in Drive instead of orphaning
+      // stale transactions.
+      const prevMeta = (monthCache.get(mk) || {}).meta || null;
+      monthCache.set(mk, {transactions: [], fileId: entry.fileId, meta: prevMeta});
+      state.months[mk] = {fileId: entry.fileId, fileName: monthFileName(mk),
+        ...computeMonthAggregates([], state.accounts, state.baseCurrency, rateToBase)};
+    }
+  }
+  const changed = [];
+  for (const [mk, txs] of Object.entries(monthsTx)) {
+    const old = oldMonths[mk];
+    const prevMeta = (monthCache.get(mk) || {}).meta || null;
+    monthCache.set(mk, {transactions: txs,
+      fileId: old ? old.fileId : null, meta: prevMeta});
+    changed.push(mk);
+  }
+  for (const mk of Object.keys(oldMonths)) {
+    if (!monthsTx[mk] && oldMonths[mk].fileId) changed.push(mk);
+  }
+  txMonth = monthKeyOf(todayISO());
+  if (!monthCache.has(txMonth)) {
+    monthCache.set(txMonth, {transactions: [], fileId: null, meta: null});
+  }
+  persist(changed);
+}
+
+/* Legacy exports may be Big5/GB-encoded rather than UTF-8; decode with
+   fallbacks so Chinese notes survive import. */
+async function readImportText(file) {
+  const buf = await file.arrayBuffer();
+  for (const enc of ["utf-8", "big5", "gb18030"]) {
+    try {
+      return new TextDecoder(enc, {fatal: true}).decode(buf);
+    } catch { /* try next encoding */ }
+  }
+  return new TextDecoder("utf-8").decode(buf);
+}
+
+async function handleImportFile(file) {
+  if (!file) return;
+  try {
+    const text = await readImportText(file);
+    const isCsv = /\.csv$/i.test(file.name) ||
+      !/^\s*[{[]/.test(text.replace(/^\uFEFF/, ""));
+    if (isCsv) { await importCsvText(text); return; }
+    const raw = JSON.parse(text);
+    if (!Array.isArray(raw.accounts) || !Array.isArray(raw.transactions)) {
+      throw new Error("Not a Money Expense Tracker export (missing accounts/transactions).");
+    }
+    if (!confirm("Replace current data with the imported file?")) return;
+    await replaceAllData(raw);
+    setStatus("Imported " + file.name);
+  } catch (err) {
+    alert("Import failed: " + err.message);
+  }
+}
+
+/* ---------------- wiring ---------------- */
+
+function showApp() {
+  $("#signin-screen").hidden = true;
+  $("#app").hidden = false;
+  $("#demo-banner").hidden = mode !== "demo";
+  document.body.classList.add("v2-app");
+  v2InjectBottomNav();
+  v2WireUiSwitch();
+  const activeTab = document.querySelector("#tabs button.active");
+  v2SyncBottomNav(activeTab ? activeTab.dataset.tab : "overview");
+  renderAll();
+}
+
+function startDemo() {
+  mode = "demo";
+  const saved = localStorage.getItem(LS_DATA);
+  const {index, monthsTx} = splitCombinedData(
+    saved ? JSON.parse(saved) : EMPTY_DATA);
+  state = normalizeIndex(index);
+  monthCache = new Map(Object.entries(monthsTx).map(([mk, txs]) =>
+    [mk, {transactions: txs, fileId: null, meta: null}]));
+  txMonth = monthKeyOf(todayISO());
+  if (!monthCache.has(txMonth)) {
+    monthCache.set(txMonth, {transactions: [], fileId: null, meta: null});
+  }
+  setStatus("Demo mode · data in this browser only");
+  showApp();
+}
+
+function handleItemAction(action, id, btn) {
+  if (!state) return;
+  if (overviewProtected && btn && btn.closest &&
+      btn.closest("#tab-overview") &&
+      (action === "edit-account" || action === "delete-account")) return;
+  const confirmDelete = (what) => confirm("Delete this " + what + "?");
+  /* Overview recent rows always belong to the current month, while
+     txMonth tracks the shared Transactions/Register month (renderAll
+     re-syncs it after renderOverview). Resolve the month from the
+     row's tab instead of disturbing txMonth/sharedMonth. */
+  const txActionMonth = btn && btn.closest && btn.closest("#tab-overview")
+    ? monthKey(todayISO()) : txMonth;
+  if (action === "edit-tx") {
+    const txs = loadedTx(txActionMonth) || [];
+    txForm(txs.find((t) => t.id === id));
+  } else if (action === "delete-tx" && confirmDelete("transaction")) {
+    const cached = monthCache.get(txActionMonth);
+    if (cached) {
+      cached.transactions = cached.transactions.filter((t) => t.id !== id);
+      persist([txActionMonth]);
+    }
+  } else if (action === "open-register") {
+    openRegister(id);
+  } else if (action === "toggle-archived") {
+    const type = btn.dataset.type;
+    if (overviewArchivedExpanded.has(type)) {
+      overviewArchivedExpanded.delete(type);
+    } else overviewArchivedExpanded.add(type);
+    renderOverview();
+  } else if (action === "toggle-all-archived") {
+    const types = ["bank", "credit", "cash"].filter((type) =>
+      state.accounts.some((a) => a.type === type && /^z/i.test(a.name.trim())));
+    const allExpanded = types.every((t) => overviewArchivedExpanded.has(t));
+    overviewArchivedExpanded.clear();
+    if (!allExpanded) types.forEach((t) => overviewArchivedExpanded.add(t));
+    renderOverview();
+  } else if (action === "repair-months") {
+    repairMonthFilesAccess().catch((err) =>
+      setStatus("Repair failed: " + err.message));
+  } else if (action === "edit-account") accountForm(accountById(id));
+  else if (action === "reconcile") reconcileForm(accountById(id));
+  else if (action === "delete-account") {
+    // Guard from index aggregates: no need to load every month.
+    const txCount = Object.values(state.months).reduce(
+      (n, entry) => n + ((entry.accountTxCounts || {})[id] || 0), 0);
+    if (txCount > 0) {
+      alert("This account has transactions — delete or move them first.");
+    } else if (confirmDelete("account")) {
+      state.accounts = state.accounts.filter((a) => a.id !== id); persist();
+    }
+  } else if (action === "edit-recurring") {
+    recurringForm(state.recurring.find((r) => r.id === id));
+  } else if (action === "delete-recurring" && confirmDelete("recurring item")) {
+    state.recurring = state.recurring.filter((r) => r.id !== id); persist();
+  } else if (action === "edit-rate") {
+    rateForm(state.exchangeRates.find((r) => r.id === id));
+  } else if (action === "delete-rate" && confirmDelete("rate")) {
+    state.exchangeRates = state.exchangeRates.filter((r) => r.id !== id); persist();
+  }
+}
+
+document.addEventListener("change", (e) => {
+  if (e.target.id === "overview-protected") {
+    overviewProtected = e.target.checked;
+    renderOverview();
+  } else if (e.target.id === "accounts-archived") {
+    accountsShowArchived = e.target.checked;
+    renderAccounts();
+  }
+});
+let suppressSwipeClickUntil = 0;
+document.addEventListener("click", (e) => {
+  if (Date.now() < suppressSwipeClickUntil) return;
+  const chip = e.target.closest("[data-v2-chip]");
+  if (chip) {
+    v2KindFilter = chip.dataset.v2Chip;
+    renderTransactions();
+    return;
+  }
+  const navBtn = e.target.closest("[data-v2-nav], [data-v2-tab]");
+  if (navBtn) {
+    v2CloseMore();
+    const target = navBtn.dataset.v2Nav || navBtn.dataset.v2Tab;
+    if (target === "add") { if (state) txForm(null); }
+    else v2NavTo(target);
+    return;
+  }
+  if (e.target.closest("[data-v2-add]")) {
+    if (state) txForm(null);
+    return;
+  }
+  if (e.target.closest("[data-v2-more]")) { v2ToggleMore(); return; }
+  if (e.target.classList && e.target.classList.contains("v2-more-backdrop")) {
+    v2CloseMore();
+    return;
+  }
+  const btn = e.target.closest("[data-action]");
+  if (!btn || !state) return;
+  handleItemAction(btn.dataset.action, Number(btn.dataset.id), btn);
+});
+
+/* Swipe/drag left to delete. Pointer events cover touch + mouse;
+   touch-action: pan-y keeps vertical scrolling native, and we only
+   engage after clear horizontal movement. */
+const SWIPE_DELETE_PX = 80;
+function swipeShouldDelete(dx, width) {
+  return dx <= -Math.min(SWIPE_DELETE_PX, Math.max(48, width * 0.35));
+}
+let swipeState = null;
+document.addEventListener("pointerdown", (e) => {
+  const wrap = e.target.closest(".swipe-wrap");
+  if (!wrap || !state || (e.pointerType === "mouse" && e.button !== 0)) return;
+  /* Protected mode blocks account edit/delete on Overview; recent
+     transaction rows there stay swipe-deletable. */
+  if (overviewProtected && wrap.closest("#tab-overview") &&
+      wrap.dataset.deleteAction === "delete-account") return;
+  swipeState = {wrap, inner: wrap.querySelector(".swipe-inner"),
+    id: e.pointerId, startX: e.clientX, startY: e.clientY,
+    dx: 0, engaged: false, dead: false};
+});
+document.addEventListener("pointermove", (e) => {
+  const sw = swipeState;
+  if (!sw || e.pointerId !== sw.id || sw.dead) return;
+  const dx = e.clientX - sw.startX, dy = e.clientY - sw.startY;
+  if (!sw.engaged) {
+    if (Math.abs(dy) > 12 && Math.abs(dy) >= Math.abs(dx)) { sw.dead = true; return; }
+    if (dx < -10 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      sw.engaged = true;
+      sw.inner.classList.add("swiping");
+      try { sw.wrap.setPointerCapture(e.pointerId); } catch (_) {}
+    } else return;
+  }
+  sw.dx = Math.max(-160, Math.min(0, dx));
+  sw.inner.style.transform = "translateX(" + sw.dx + "px)";
+  sw.wrap.classList.toggle("swipe-armed",
+    swipeShouldDelete(sw.dx, sw.wrap.offsetWidth));
+});
+function endSwipe(e, cancelled) {
+  const sw = swipeState;
+  if (!sw || e.pointerId !== sw.id) return;
+  swipeState = null;
+  if (!sw.engaged) return;
+  suppressSwipeClickUntil = Date.now() + 400;
+  const shouldDelete = !cancelled &&
+    swipeShouldDelete(sw.dx, sw.wrap.offsetWidth);
+  const snapBack = () => {
+    if (!sw.inner.isConnected) return;
+    sw.inner.classList.remove("swiping");
+    sw.inner.style.transform = "";
+    sw.wrap.classList.remove("swipe-armed");
+  };
+  if (shouldDelete) {
+    // Existing delete flow (confirm + guards) runs synchronously;
+    // if cancelled/guarded, the row snaps back.
+    handleItemAction(sw.wrap.dataset.deleteAction,
+      Number(sw.wrap.dataset.id), sw.wrap);
+  }
+  snapBack();
+}
+document.addEventListener("pointerup", (e) => endSwipe(e, false));
+document.addEventListener("pointercancel", (e) => endSwipe(e, true));
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") v2CloseMore();
+  const wrap = e.target.closest && e.target.closest(".swipe-wrap");
+  if (!wrap || !state) return;
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    handleItemAction(wrap.dataset.action, Number(wrap.dataset.id), wrap);
+  } else if (e.key === "Delete" || e.key === "Backspace") {
+    e.preventDefault();
+    if (overviewProtected && wrap.closest("#tab-overview") &&
+        wrap.dataset.deleteAction === "delete-account") return;
+    handleItemAction(wrap.dataset.deleteAction, Number(wrap.dataset.id), wrap);
+  }
+});
+
+$("#tabs").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-tab]");
+  if (!btn) return;
+  document.querySelectorAll("#tabs button").forEach((b) =>
+    b.classList.toggle("active", b === btn));
+  document.querySelectorAll(".tab").forEach((s) =>
+    s.classList.toggle("active", s.id === "tab-" + btn.dataset.tab));
+  // The category filter only applies to Transactions; hide the bar on
+  // other tabs. Hiding keeps the selected value for when you return.
+  $("#category-bar").hidden = btn.dataset.tab !== "transactions";
+  v2CloseMore();
+  v2SyncBottomNav(btn.dataset.tab);
+  // Overview always starts protected.
+  if (btn.dataset.tab === "overview") overviewProtected = true;
+  // Fresh render on entry so the tab reflects the latest loaded data.
+  if (state) {
+    const renders = {overview: renderOverview, transactions: renderTransactions,
+      accounts: renderAccounts, reports: renderReports,
+      cashflow: renderCashFlow,
+      forecast: renderForecast, settings: renderSettings};
+    try { renders[btn.dataset.tab]?.(); }
+    catch (e) { console.error(btn.dataset.tab, e); }
+  }
+});
+/* Header controls: force reload + day/night switch (all views,
+   including the sign-in screen — header is outside #app). */
+const LS_THEME = "met-theme";
+function forceReloadUrl(href, now) {
+  const url = new URL(href);
+  url.searchParams.set("_r", String(now));
+  url.hash = ""; // never carry an OAuth token fragment into a reload
+  return url.toString();
+}
+$("#force-reload-btn").onclick = () => {
+  // ?_r=timestamp makes the browser re-fetch index.html, and the
+  // inline script in index.html propagates _r onto styles.css /
+  // config.js / app.js so those bypass cache too. Other params
+  // (e.g. manual=1) are kept; the OAuth redirect_uri is built from
+  // origin + pathname only, so _r cannot break sign-in, and the
+  // saved session token survives in sessionStorage.
+  location.href = forceReloadUrl(location.href, Date.now());
+};
+function applyTheme(theme, persist) {
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.style.colorScheme = theme;
+  const meta = document.getElementById("theme-color");
+  if (meta) meta.content = theme === "dark" ? "#13131d" : "#f4f4f8";
+  const btn = $("#theme-toggle-btn");
+  const dark = theme === "dark";
+  btn.textContent = dark ? "☀️" : "🌙";
+  btn.title = dark ? "Switch to day mode" : "Switch to night mode";
+  btn.setAttribute("aria-label", btn.title);
+  btn.setAttribute("aria-pressed", String(dark));
+  if (persist) {
+    try { localStorage.setItem(LS_THEME, theme); } catch (e) { /* ignore */ }
+  }
+}
+applyTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light", false);
+$("#theme-toggle-btn").onclick = () =>
+  applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
+// Follow system changes only while the user has made no explicit choice.
+if (window.matchMedia) {
+  window.matchMedia("(prefers-color-scheme: dark)")
+    .addEventListener?.("change", (e) => {
+      let saved = null;
+      try { saved = localStorage.getItem(LS_THEME); } catch (err) { /* ignore */ }
+      if (saved !== "dark" && saved !== "light") {
+        applyTheme(e.matches ? "dark" : "light", false);
+      }
+    });
+}
+$("#add-tx-btn").onclick = () => txForm(null);
+$("#add-account-btn").onclick = () => accountForm(null);
+$("#add-recurring-btn").onclick = () => recurringForm(null);
+$("#add-rate-btn").onclick = () => rateForm();
+$("#tx-search").oninput = renderTransactions;
+$("#tx-filter-account").onchange = renderTransactions;
+$("#category-filter").onchange = () => {
+  // Jump to Transactions so the category's records are what you see.
+  document.querySelector('[data-tab="transactions"]').click();
+  renderTransactions();
+};
+const shiftMonthKey = (mk, delta) => {
+  const [y, m] = mk.split("-").map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+};
+const shiftTxMonth = (delta) => {
+  setSharedMonth(shiftMonthKey(getSharedMonth(), delta));
+  renderTransactions();
+};
+const shiftReportMonth = (delta) => {
+  setSharedMonth(shiftMonthKey(getSharedMonth(), delta));
+  renderReports();
+};
+$("#tx-month-prev").onclick = () => shiftTxMonth(-1);
+$("#tx-month-next").onclick = () => shiftTxMonth(1);
+$("#tx-month-prev-year").onclick = () => shiftTxMonth(-12);
+$("#tx-month-next-year").onclick = () => shiftTxMonth(12);
+$("#report-month-prev").onclick = () => shiftReportMonth(-1);
+$("#report-month-next").onclick = () => shiftReportMonth(1);
+$("#report-month-prev-year").onclick = () => shiftReportMonth(-12);
+$("#report-month-next-year").onclick = () => shiftReportMonth(12);
+const shiftAccountMonth = (delta) => {
+  setSharedMonth(shiftMonthKey(getSharedMonth(), delta));
+  renderAccounts(); // aggregates only; no month file download
+};
+$("#account-month-prev").onclick = () => shiftAccountMonth(-1);
+$("#account-month-next").onclick = () => shiftAccountMonth(1);
+$("#account-month-prev-year").onclick = () => shiftAccountMonth(-12);
+$("#account-month-next-year").onclick = () => shiftAccountMonth(12);
+$("#account-month").onchange = (e) => {
+  if (!isMonthKey(e.target.value)) return;
+  setSharedMonth(e.target.value);
+  renderAccounts();
+};
+$("#tx-month").onchange = (e) => {
+  if (!isMonthKey(e.target.value)) return;
+  setSharedMonth(e.target.value);
+  renderTransactions(); // loads that month on demand
+};
+$("#report-month").onchange = (e) => {
+  if (!isMonthKey(e.target.value)) return;
+  setSharedMonth(e.target.value);
+  renderReports();
+};
+$("#register-back").onclick = () =>
+  document.querySelector('[data-tab="accounts"]').click();
+$("#register-account").onchange = (e) => {
+  registerAccountId = Number(e.target.value);
+  renderRegister();
+};
+const shiftRegisterMonth = (delta) => {
+  setSharedMonth(shiftMonthKey(getSharedMonth(), delta));
+  renderRegister();
+};
+$("#register-month-prev").onclick = () => shiftRegisterMonth(-1);
+$("#register-month-next").onclick = () => shiftRegisterMonth(1);
+$("#register-month-prev-year").onclick = () => shiftRegisterMonth(-12);
+$("#register-month-next-year").onclick = () => shiftRegisterMonth(12);
+$("#register-month").onchange = (e) => {
+  if (!isMonthKey(e.target.value)) return;
+  setSharedMonth(e.target.value);
+  renderRegister();
+};
+$("#cf-account").onchange = (e) => { cfAccountId = e.target.value; renderCashFlow(); };
+$("#cf-from").onchange = (e) => {
+  if (!isMonthKey(e.target.value)) return;
+  cfFrom = e.target.value; cfRangeTouched = true; renderCashFlow();
+};
+$("#cf-to").onchange = (e) => {
+  if (!isMonthKey(e.target.value)) return;
+  cfTo = e.target.value; cfRangeTouched = true; renderCashFlow();
+};
+document.querySelectorAll("[data-cf-preset]").forEach((btn) => {
+  btn.onclick = () => {
+    const currentMk = monthKey(todayISO());
+    const preset = btn.dataset.cfPreset;
+    if (preset === "all") {
+      const d = cashFlowDefaultRange(state.months, currentMk);
+      cfFrom = d.fromMk; cfTo = d.toMk;
+    } else {
+      cfTo = currentMk;
+      cfFrom = shiftMonthKey(currentMk, -(Number(preset) - 1));
+    }
+    cfRangeTouched = true;
+    renderCashFlow();
+  };
+});
+$("#base-currency").onchange = async (e) => {
+  // Base-currency aggregates are stored per month, so recompute them
+  // all: this is the one settings change that loads every month.
+  state.baseCurrency = e.target.value;
+  try {
+    await ensureMonths(Object.keys(state.months));
+    for (const mk of Object.keys(state.months)) refreshMonthAggregates(mk);
+  } catch (err) { setStatus("Could not recompute totals: " + err.message); }
+  persist();
+};
+
+$("#export-btn").onclick = async () => {
+  // Export is the combined old shape, so load every month first.
+  setStatus("Loading all months for export…");
+  try {
+    await ensureMonths(Object.keys(state.months));
+  } catch (err) {
+    setStatus("Export failed: " + err.message);
+    return;
+  }
+  const blob = new Blob([JSON.stringify(
+    {exportedAt: new Date().toISOString(), app: "Money Expense Tracker",
+     ...combinedData()},
+    null, 2)], {type: "application/json"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "money-expense-tracker-export.json";
+  a.click();
+  URL.revokeObjectURL(a.href);
+  setStatus("Exported all months");
+};
+$("#import-file").onchange = async (e) => {
+  await handleImportFile(e.target.files[0]);
+  e.target.value = "";
+};
+$("#import-csv-file").onchange = async (e) => {
+  await handleImportFile(e.target.files[0]);
+  e.target.value = "";
+};
+$("#save-btn").onclick = () => {
+  if (mode === "demo") { saveDemo(); return; }
+  clearTimeout(pendingSave);
+  indexDirty = true;
+  saveToDrive().catch((err) => setStatus("Save failed: " + err.message));
+};
+$("#reload-btn").onclick = () => {
+  if (mode !== "demo") loadFromDrive().catch((err) =>
+    setStatus("Reload failed: " + err.message));
+};
+$("#repair-btn").onclick = () =>
+  repairMonthFilesAccess().catch((err) => {
+    setStatus("Repair failed: " + err.message);
+    alert("Repair failed: " + err.message);
+  });
+$("#conflict-reload").onclick = () =>
+  loadFromDrive().catch((err) => setStatus("Reload failed: " + err.message));
+$("#conflict-overwrite").onclick = () => {
+  clearTimeout(pendingSave);
+  saveToDrive(true).catch((err) => setStatus("Save failed: " + err.message));
+};
+$("#conflict-dismiss").onclick = hideConflict;
+
+/* ---------------- init ---------------- */
+
+(async function init() {
+  v2WireUiSwitch();
+  $("#data-file-name").textContent = CONFIG.DATA_FILE_NAME || "";
+  if (DEMO) { startDemo(); return; }
+  $("#signin-screen").hidden = false;
+  setStatus("Not signed in");
+  // Sign in with Google by default, no popup: redirect token or saved
+  // token, otherwise one automatic full-page redirect to Google.
+  // (GIS silent re-auth still opens a popup, which webviews block.)
+  // Add ?manual=1 to the URL to stay on the sign-in screen instead.
+  const manual = new URLSearchParams(location.search).has("manual");
+  if (handleRedirectToken() || restoreToken()) {
+    try {
+      setStatus("Signing in with Google…");
+      mode = "drive";
+      await loadFromDrive();
+      return;
+    } catch (err) {
+      setStatus("Not signed in");
+    }
+  }
+  if (!manual) {
+    const last = Number(sessionStorage.getItem("met-auto-redirect") || 0);
+    if (Date.now() - last > 10 * 60 * 1000) {
+      sessionStorage.setItem("met-auto-redirect", String(Date.now()));
+      setStatus("Redirecting to Google sign-in…");
+      startRedirectAuth();
+      return;
+    }
+  }
+  $("#demo-btn").onclick = startDemo;
+  $("#signin-btn").onclick = () => {
+    setStatus("Redirecting to Google sign-in…");
+    startRedirectAuth();
+  };
+})();

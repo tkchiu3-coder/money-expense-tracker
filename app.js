@@ -2824,6 +2824,22 @@ function applyTheme(theme, persist) {
 applyTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light", false);
 $("#theme-toggle-btn").onclick = () =>
   applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
+/* UI version switch (old UI): back to the new design. The choice
+   persists in localStorage (met-ui) and ?ui= makes it explicit;
+   both UIs share this shell and the same Drive data. */
+for (const id of ["#ui-switch-btn", "#ui-switch-settings-btn"]) {
+  const btn = $(id);
+  if (!btn) continue;
+  btn.textContent = "New version";
+  btn.onclick = () => {
+    try { localStorage.setItem("met-ui", "new"); } catch (e) { /* ignore */ }
+    const url = new URL(location.href);
+    url.searchParams.set("ui", "new");
+    url.searchParams.delete("_r");
+    url.hash = "";
+    location.href = url.toString();
+  };
+}
 // Follow system changes only while the user has made no explicit choice.
 if (window.matchMedia) {
   window.matchMedia("(prefers-color-scheme: dark)")

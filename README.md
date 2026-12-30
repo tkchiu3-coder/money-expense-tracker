@@ -36,7 +36,17 @@ negative when money is owed (derived: opening balance + sum of
 
 ## Files
 
-- `index.html`, `app.js`, `styles.css` — the app
+- `index.html` — shared shell; picks the UI version before first paint
+- `app-v2.js`, `styles-v2.css` — **new version (v2 design, default)**:
+  fintech card design, bottom navigation on mobile, spending donut,
+  net-worth heroes. Same data layer as the old version.
+- `app.js`, `styles.css` — **old version**, kept intact
+- Switching: the startup page has an **Old version** button next to
+  "Sign in with Google" / "Use local demo instead" (in the old UI it
+  reads **New version**); Settings → Interface has the same switch.
+  `?ui=old` / `?ui=new` also work. The choice persists in
+  `localStorage` (`met-ui`) so it survives the OAuth redirect; both
+  UIs read/write the identical Drive index + monthly files.
 - `config.js` — set `GOOGLE_CLIENT_ID` here (empty = local demo mode)
 - No seed/personal data file: this repo is public, so account names,
   balances and transactions must never be committed here. `.gitignore`

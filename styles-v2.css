@@ -1,0 +1,794 @@
+/* Money Expense Tracker — UI v2 (loaded instead of styles.css when
+   ui=new). Same DOM ids/classes as v1 plus the .v2-* classes the v2
+   JS emits, so this file must cover every selector the app uses.
+   Design: clean fintech — off-white lavender-grey background, white
+   rounded cards (16-20px), soft shadows instead of harsh borders,
+   indigo/violet primary, teal/orange/coral/purple accents, pill
+   chips, pastel icon chips, indigo gradient hero. System fonts only,
+   no external assets.
+   Functional layout invariants carried over from styles.css:
+   - Begin/End account columns fixed 150px desktop / 112px at
+     <=700px, shared by header, group subtotals and rows so they
+     align exactly.
+   - Transactions paired rows nowrap, spanning the full content
+     width so right edges align; Add buttons margin-left:auto so
+     every primary Add button sits at the container's far right.
+   - Swipe rows touch-action:pan-y (vertical scroll still works).
+   - Switch 46x26. Form-row currency 120px / kind 130px.
+   - Header fits 390px: title (~235px) + two 40px icon buttons +
+     gaps inside the 358px content column; sync status wraps to
+     its own line on phones. */
+
+:root {
+  color-scheme: light;
+  --bg: #f4f4f8; --card: #ffffff; --surface-2: #eef0f7;
+  --text: #17182b; --muted: #555973;
+  --accent: #4f46e5; --accent-bg: #4f46e5; --accent-strong: #4338ca;
+  --accent-text: #ffffff; --border: #e4e5f0; --border-strong: #c9cbe0;
+  --pos: #15803d; --neg: #b91c1c;
+  --teal: #0f766e; --orange: #9a3412; --coral: #c2410c; --purple: #7e22ce;
+  --warn-bg: #fef3c7; --banner-bg: #e0e7ff;
+  --ring: rgba(79, 70, 229, .20);
+  --shadow: 0 1px 2px rgba(23, 24, 60, .05), 0 8px 24px rgba(23, 24, 60, .06);
+  --shadow-sm: 0 1px 2px rgba(23, 24, 60, .06), 0 4px 14px rgba(23, 24, 60, .05);
+  --chip-default-bg: #e0e7ff; --chip-default-fg: #3730a3;
+  --nav-bg: rgba(255, 255, 255, .88);
+  --radius: 18px;
+}
+/* Night mode: set by the header switch (saved choice), defaulting to
+   the system preference on first visit — index.html sets data-theme
+   before first paint. Same language: deep navy-charcoal background,
+   lighter cards, indigo accents. --accent is the text/border indigo
+   (light enough on dark cards); filled surfaces keep --accent-bg
+   #4f46e5 so white text on them stays >=4.5:1. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #10121f; --card: #1b1e30; --surface-2: #232740;
+  --text: #f2f3fa; --muted: #b9bed8;
+  --accent: #a5b4fc; --accent-strong: #c7d2fe;
+  --border: #2d3150; --border-strong: #3d4266;
+  --pos: #4ade80; --neg: #fca5a5;
+  --teal: #5eead4; --orange: #fdba74; --coral: #fca5a5; --purple: #d8b4fe;
+  --warn-bg: #453a12; --banner-bg: #252a52;
+  --ring: rgba(165, 180, 252, .28);
+  --shadow: 0 1px 2px rgba(0, 0, 0, .35), 0 10px 28px rgba(0, 0, 0, .35);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .35), 0 4px 14px rgba(0, 0, 0, .30);
+  --chip-default-bg: #2a2f55; --chip-default-fg: #c7d2fe;
+  --nav-bg: rgba(27, 30, 48, .88);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--accent); }
+code {
+  background: var(--surface-2); border-radius: 6px; padding: .08rem .35rem;
+  font-size: .88em; overflow-wrap: anywhere;
+}
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.amount, .value, .day-totals, .cat-amount, td,
+.v2-hero-value, .v2-summary-value, .v2-donut-center-value {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Header ---------- */
+header {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem;
+  padding: 1.1rem 1rem .6rem; max-width: 1040px; margin: 0 auto;
+}
+header h1 { font-size: 1.35rem; font-weight: 750; letter-spacing: -.02em; margin: 0; }
+.sync-status { color: var(--muted); font-size: .85rem; }
+/* Top-right header controls: force reload + day/night switch (+ the
+   v2 UI switch when present). Icon-only so the title keeps its row
+   at 390px; the sync status wraps to its own line on phones, and
+   the controls wrap right-aligned rather than overflow if a wider
+   secondary button joins them. */
+.header-controls {
+  margin-left: auto; display: flex; flex-wrap: wrap; gap: .4rem;
+  justify-content: flex-end; flex: none;
+}
+.icon-btn {
+  width: 40px; height: 40px; padding: 0; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 1.05rem; line-height: 1; box-shadow: var(--shadow-sm);
+}
+#ui-switch-btn, #ui-switch-settings-btn {
+  height: 40px; padding: 0 .85rem; border-radius: 999px;
+  background: var(--card); color: var(--accent-strong);
+  font-weight: 650; box-shadow: var(--shadow-sm);
+}
+@media (max-width: 560px) {
+  .sync-status { order: 3; flex-basis: 100%; }
+}
+main, #signin-screen { max-width: 1040px; margin: 0 auto; padding: 0 1rem 3rem; }
+.banner {
+  width: min(1008px, calc(100% - 2rem)); margin: 0 auto 1rem;
+  padding: .7rem 1rem; background: var(--banner-bg);
+  border-radius: 14px; font-size: .9rem;
+}
+.banner.warn { background: var(--warn-bg); }
+.banner button { margin-left: .5rem; }
+
+/* ---------- Sign-in: centered card, buttons wrap ---------- */
+#signin-screen {
+  max-width: 560px; margin: 2rem auto 3rem; padding: 1.6rem;
+  background: var(--card); border-radius: 20px; box-shadow: var(--shadow);
+}
+#signin-screen p { margin-top: 0; }
+#signin-screen button { margin: .35rem .5rem .35rem 0; }
+#signin-screen .error { margin-bottom: 0; }
+
+/* ---------- Tabs: desktop pill bar (mobile uses bottom nav) ---------- */
+nav#tabs {
+  display: flex; gap: .25rem; overflow-x: auto; scrollbar-width: none;
+  background: var(--card); border-radius: 999px; padding: .35rem;
+  box-shadow: var(--shadow-sm); margin: .6rem 0 1rem;
+  -webkit-overflow-scrolling: touch;
+}
+nav#tabs::-webkit-scrollbar { display: none; }
+nav#tabs button {
+  border: none; background: transparent; color: var(--muted);
+  padding: .5rem .95rem; border-radius: 999px; white-space: nowrap;
+  cursor: pointer; font-weight: 600; box-shadow: none;
+}
+nav#tabs button:hover { color: var(--text); }
+nav#tabs button.active {
+  background: linear-gradient(135deg, #4338ca, #4f46e5 55%, #7c3aed);
+  color: #fff; box-shadow: 0 4px 14px rgba(79, 70, 229, .35);
+}
+.tab { display: none; }
+.tab.active { display: block; }
+
+/* ---------- Generic cards / rows ---------- */
+.cards {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: .8rem; margin: 1rem 0;
+}
+.card {
+  background: var(--card); border-radius: var(--radius);
+  padding: 1.05rem 1.1rem; box-shadow: var(--shadow-sm);
+}
+.card .label {
+  color: var(--muted); font-size: .78rem; font-weight: 650;
+  text-transform: uppercase; letter-spacing: .05em;
+}
+.card .value { font-size: 1.5rem; font-weight: 750; letter-spacing: -.01em; margin-top: .25rem; }
+.card .sub { color: var(--muted); font-size: .85rem; }
+.row {
+  display: flex; align-items: center; gap: .75rem; background: var(--card);
+  border-radius: 16px; padding: .75rem .95rem; margin-bottom: .6rem;
+  box-shadow: var(--shadow-sm);
+}
+.row .grow { flex: 1; min-width: 0; }
+.row .title { font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .meta { color: var(--muted); font-size: .82rem; }
+.row .amount { font-weight: 700; text-align: right; white-space: nowrap; }
+.row .amount .meta { font-weight: 400; }
+.pos { color: var(--pos); } .neg { color: var(--neg); }
+.day-group-header {
+  position: sticky; top: 0; z-index: 2;
+  display: flex; flex-wrap: wrap; align-items: baseline;
+  justify-content: space-between; gap: .15rem 1rem;
+  background: var(--bg); border-bottom: 1px solid var(--border-strong);
+  padding: .55rem .15rem .4rem; margin: 1.1rem 0 .6rem;
+}
+.day-group-header:first-child { margin-top: .25rem; }
+.day-group-header .day-title { font-weight: 750; }
+.day-group-header .meta { color: var(--muted); font-size: .82rem; }
+.day-group-header .day-totals { color: var(--muted); font-size: .88rem; white-space: nowrap; }
+
+/* ---------- Controls ---------- */
+.toolbar { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: 1rem 0; }
+.toolbar[hidden] { display: none; }
+.toolbar label {
+  display: inline-flex; align-items: center; gap: .35rem; flex-wrap: wrap;
+  font-weight: 600; font-size: .92rem;
+}
+.toolbar label button { padding: .45rem .55rem; }
+button, .file-btn {
+  border: 1px solid var(--border); background: var(--card); color: var(--text);
+  padding: .55rem .95rem; border-radius: 12px; cursor: pointer;
+  font-size: .95rem; font-weight: 600; font-family: inherit;
+  display: inline-flex; align-items: center; justify-content: center; gap: .35rem;
+  transition: transform .12s ease, box-shadow .12s ease, background .12s ease;
+}
+button:hover, .file-btn:hover { box-shadow: var(--shadow-sm); }
+button:active, .file-btn:active { transform: scale(.98); }
+button.primary {
+  background: linear-gradient(135deg, #4338ca, #4f46e5 55%, #7c3aed);
+  color: #fff; border-color: transparent;
+  box-shadow: 0 6px 18px rgba(79, 70, 229, .32);
+}
+button.small { padding: .28rem .6rem; font-size: .82rem; border-radius: 999px; }
+button.danger { color: var(--neg); }
+button:disabled { opacity: .45; cursor: default; box-shadow: none; transform: none; }
+input, select, textarea {
+  padding: .6rem .7rem; border: 1px solid var(--border); border-radius: 12px;
+  background: var(--card); color: var(--text); font-size: 1rem;
+  font-family: inherit; max-width: 100%;
+}
+input:focus, select:focus, textarea:focus {
+  outline: none; border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--ring);
+}
+h2 { font-size: 1.12rem; font-weight: 750; letter-spacing: -.01em; margin: 1.5rem 0 .6rem; }
+.hint { color: var(--muted); font-size: .88rem; }
+.error { color: var(--neg); min-height: 1.2em; }
+.empty { color: var(--muted); padding: 1.5rem 0; text-align: center; }
+
+/* ---------- Reports: bars / categories / tables ---------- */
+.bar-row {
+  display: grid; grid-template-columns: 130px 1fr 110px; gap: .6rem;
+  align-items: center; margin-bottom: .45rem;
+}
+.cat-row { margin-bottom: .85rem; }
+.cat-head {
+  display: flex; justify-content: space-between; align-items: baseline;
+  gap: 1rem; margin-bottom: .3rem;
+}
+.cat-name { font-weight: 650; overflow-wrap: anywhere; }
+.cat-amount { white-space: nowrap; font-weight: 700; }
+.cat-subs {
+  display: flex; flex-wrap: wrap; gap: .3rem .9rem; margin-top: .35rem;
+  color: var(--muted); font-size: .85rem;
+}
+.cat-sub { white-space: nowrap; }
+.bar-track { background: var(--surface-2); border-radius: 999px; height: 10px; overflow: hidden; }
+.bar-fill {
+  background: linear-gradient(90deg, #4f46e5, #7c3aed);
+  height: 100%; border-radius: 999px;
+}
+.bar-fill.over { background: linear-gradient(90deg, #b91c1c, #dc2626); }
+table {
+  width: 100%; border-collapse: separate; border-spacing: 0;
+  background: var(--card); border-radius: 16px; overflow: hidden;
+  box-shadow: var(--shadow-sm);
+}
+th, td { padding: .6rem .85rem; text-align: right; border-bottom: 1px solid var(--border); }
+th {
+  background: var(--surface-2); color: var(--muted); font-size: .78rem;
+  font-weight: 700; text-transform: uppercase; letter-spacing: .04em;
+}
+th:first-child, td:first-child { text-align: left; }
+tr:last-child td { border-bottom: none; }
+
+/* ---------- Dialog / forms ---------- */
+dialog {
+  border: none; border-radius: 20px; background: var(--card);
+  color: var(--text); width: min(480px, 92vw); padding: 1.4rem;
+  box-shadow: 0 24px 64px rgba(10, 10, 40, .35);
+}
+dialog::backdrop { background: rgba(15, 16, 40, .5); backdrop-filter: blur(2px); }
+dialog h2, #form-title { margin-top: 0; }
+#form-fields label {
+  display: block; margin-bottom: .85rem; font-size: .88rem;
+  font-weight: 600; color: var(--muted);
+}
+#form-fields input, #form-fields select, #form-fields textarea {
+  display: block; width: 100%; margin-top: .35rem; color: var(--text);
+  font-weight: 400;
+}
+.dialog-actions { display: flex; justify-content: flex-end; gap: .5rem; margin-top: 1.1rem; }
+.dialog-actions button { min-width: 96px; }
+/* Transaction form: currency + amount on one row (widths preserved) */
+#form-fields .form-row { display: flex; gap: .6rem; }
+#form-fields .form-row label { flex: 1 1 0; min-width: 0; }
+#form-fields .form-row label[data-field="currency"] { flex: 0 1 120px; }
+#form-fields .form-row label[data-field="kind"] { flex: 0 1 130px; }
+#form-fields label[hidden] { display: none; }
+/* Exchange-rate form: "Get latest from XE" row under the rate field */
+.xe-row {
+  display: flex; flex-wrap: wrap; align-items: center;
+  gap: .4rem .6rem; margin: -.35rem 0 .85rem;
+}
+.xe-row button { flex: none; }
+.xe-row .hint { flex: 1 1 180px; }
+
+/* ---------- Accounts ---------- */
+.account-totals {
+  display: flex; flex-wrap: wrap; align-items: baseline;
+  justify-content: space-between; gap: .15rem 1rem;
+  border-bottom: 1px solid var(--border-strong);
+  padding: .55rem .15rem .4rem; margin: .25rem 0 .6rem;
+}
+.account-totals .day-title { font-weight: 750; }
+.account-totals .meta { color: var(--muted); font-size: .82rem; }
+.account-totals .day-totals {
+  color: var(--muted); font-size: .92rem; white-space: nowrap; font-weight: 700;
+}
+.row .amount.begin-end { font-weight: 650; line-height: 1.35; }
+.row .amount.begin-end .meta { font-weight: 400; }
+/* Fixed column widths so header, group subtotals and account rows
+   align exactly (150px desktop; 112px at <=700px below). */
+.account-grid-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) 150px 150px;
+  gap: .6rem; align-items: center; padding: .6rem .15rem;
+  border-bottom: 1px solid var(--border);
+}
+.account-grid-row .grow { min-width: 0; }
+.account-grid-row .title {
+  font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.account-grid-row .meta { color: var(--muted); font-size: .82rem; }
+.account-grid-row .amount { font-weight: 700; text-align: right; white-space: nowrap; }
+.account-grid-head {
+  color: var(--muted); font-size: .76rem; font-weight: 700;
+  text-transform: uppercase; letter-spacing: .04em;
+  border-bottom: 1px solid var(--border-strong); padding-bottom: .35rem;
+}
+.account-group-head {
+  background: transparent; margin-top: .7rem;
+  border-bottom: 1px solid var(--border-strong);
+}
+.account-group-head .day-title { font-weight: 750; }
+.account-grid-row:last-child,
+.swipe-wrap:last-child .account-grid-row { border-bottom: none; }
+.overview-accounts-head {
+  background: transparent; box-shadow: none; border-radius: 0;
+  padding: .2rem .15rem; margin: .9rem 0 .4rem;
+  flex-wrap: nowrap; align-items: center;
+}
+.overview-accounts-head button { flex: none; margin-left: auto; }
+.overview-accounts-head .title { font-size: 1.15rem; font-weight: 750; }
+.overview-accounts-head .grow { flex: 1 1 auto; }
+.archived-toggle {
+  display: block; width: 100%; text-align: left;
+  background: none; border: none; border-bottom: 1px solid var(--border);
+  border-radius: 0; box-shadow: none;
+  color: var(--muted); font: inherit; font-weight: 650;
+  padding: .65rem .15rem; cursor: pointer;
+}
+.archived-toggle:hover { box-shadow: none; color: var(--text); }
+.register-link { cursor: pointer; }
+.register-link:hover .title { text-decoration: underline; }
+.register-title { margin: 0; font-size: 1.15rem; }
+
+/* ---------- Cash-flow chart ---------- */
+.cf-svg {
+  width: 100%; height: auto; aspect-ratio: 820 / 380; display: block;
+  background: var(--card); border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+}
+.cf-grid { stroke: var(--border); stroke-width: 1; }
+.cf-zero { stroke: var(--muted); stroke-width: 1.4; }
+.cf-area { fill: var(--accent-bg); opacity: .18; }
+.cf-area-neg { fill: var(--neg); opacity: .22; }
+.cf-line {
+  fill: none; stroke: var(--accent); stroke-width: 2.4;
+  stroke-linejoin: round; stroke-linecap: round;
+}
+.cf-axis { fill: var(--muted); font-size: 13px; }
+.cf-dot { fill: transparent; cursor: pointer; }
+.cf-dot:hover { fill: var(--accent); }
+
+/* ---------- Swipe-left-to-delete rows ---------- */
+.swipe-wrap {
+  position: relative; overflow: hidden; border-radius: 16px;
+  margin-bottom: .6rem; cursor: pointer; touch-action: pan-y;
+  -webkit-user-select: none; user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.swipe-wrap.grid { border-radius: 0; margin-bottom: 0; }
+.swipe-wrap:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.swipe-bg {
+  position: absolute; inset: 0;
+  background: linear-gradient(90deg, #dc2626, #b91c1c);
+  color: #fff; display: flex; align-items: center;
+  justify-content: flex-end; padding-right: 1.2rem; font-weight: 700;
+}
+.swipe-wrap.swipe-armed .swipe-bg { background: #991b1b; }
+.swipe-inner { position: relative; transition: transform .2s ease; }
+.swipe-inner.swiping { transition: none; }
+.swipe-wrap .row { margin-bottom: 0; }
+.swipe-wrap .account-grid-row { background: var(--bg); }
+
+/* ---------- Protected-mode / archived switch (46x26) ---------- */
+.switch-label {
+  display: inline-flex; align-items: center; gap: .45rem;
+  font-weight: 650; cursor: pointer; user-select: none;
+}
+.switch { position: relative; display: inline-block; width: 46px; height: 26px; flex: none; }
+.switch input {
+  position: absolute; opacity: 0; width: 100%; height: 100%;
+  margin: 0; cursor: pointer;
+}
+.switch .slider {
+  position: absolute; inset: 0; border-radius: 999px;
+  background: var(--border-strong); transition: background .15s ease;
+  pointer-events: none;
+}
+.switch .slider::after {
+  content: ""; position: absolute; top: 3px; left: 3px;
+  width: 20px; height: 20px; border-radius: 50%; background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .3); transition: transform .15s ease;
+}
+.switch input:checked + .slider { background: var(--accent-bg); }
+.switch input:checked + .slider::after { transform: translateX(20px); }
+.switch input:focus-visible + .slider { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ---------- Transactions header: compact paired rows ----------
+   Both rows span the full content width so their right edges align
+   at every width. Row 2: category select (left, capped) + Add
+   button pushed far right with margin-left:auto. Row 3: account
+   filter (left, capped) + search flex:1 to the far right end.
+   At 390px the content column is 358px (1rem page padding each
+   side): category select gets 358 - Add (~165px) - gap 8 = ~185px;
+   account + search share 358 - 8 = 350px. On desktop (content up
+   to 1008px) the search stretches to the end and the Add button's
+   right edge aligns with the search bar's right edge. */
+.toolbar.tx-row { flex-wrap: nowrap; margin: .5rem 0; }
+#tab-transactions .tx-row:first-child { margin-top: .75rem; }
+#category-bar { flex-wrap: wrap; }
+#category-filter { flex: 1 1 0; min-width: 0; max-width: 340px; }
+#add-tx-btn {
+  flex: none; white-space: nowrap; padding: .55rem .8rem; margin-left: auto;
+}
+#category-summary { flex: 1 1 100%; }
+#category-summary:empty { display: none; }
+#tx-search { flex: 1 1 0; min-width: 0; }
+#tx-filter-account { flex: 1 1 0; min-width: 0; max-width: 260px; }
+
+/* ---------- Accounts header ----------
+   Month row, then Archived toggle with Add account right-aligned
+   on the same row. At 390px (358px content): label+count (~140px)
+   + switch 46px + button (~135px) + gaps fits without wrapping. */
+.toolbar.acct-row { margin: .5rem 0; }
+#tab-accounts .acct-row:first-child { margin-top: .75rem; }
+.toolbar.acct-actions { flex-wrap: nowrap; }
+#accounts-archived-toggle { min-width: 0; }
+#accounts-archived-toggle .switch { flex: none; }
+#add-account-btn {
+  margin-left: auto; flex: none; white-space: nowrap; padding: .55rem .8rem;
+}
+/* All primary Add buttons share the same right-edge position
+   (container far right) across views. */
+#add-recurring-btn, #add-rate-btn {
+  margin-left: auto; flex: none; white-space: nowrap;
+}
+
+/* ==================================================================
+   V2 components (emitted by the v2 JS)
+   ================================================================== */
+
+/* Home layout: hero+quick and donut side by side on desktop,
+   stacked below. At 1040px container the content column is
+   1008px, so each home column is (1008 - 16 gap) / 2 = 496px. */
+.v2-home-grid { display: grid; gap: 1rem; margin: 1rem 0; align-items: start; }
+.v2-hero-wrap { display: grid; gap: 1rem; min-width: 0; }
+@media (min-width: 860px) {
+  .v2-home-grid { grid-template-columns: 1fr 1fr; }
+}
+
+/* Hero: indigo gradient card, white text, soft decorative glow. */
+.v2-hero {
+  position: relative; overflow: hidden; color: #fff;
+  background: linear-gradient(135deg, #4338ca 0%, #4f46e5 48%, #7c3aed 100%);
+  border-radius: 20px; padding: 1.35rem 1.4rem;
+  box-shadow: 0 14px 34px rgba(79, 70, 229, .38);
+}
+.v2-hero::before, .v2-hero::after {
+  content: ""; position: absolute; border-radius: 50%;
+  background: rgba(255, 255, 255, .12); pointer-events: none;
+}
+.v2-hero::before { width: 220px; height: 220px; top: -110px; right: -60px; }
+.v2-hero::after { width: 140px; height: 140px; bottom: -80px; right: 70px;
+  background: rgba(255, 255, 255, .08); }
+.v2-hero > * { position: relative; z-index: 1; }
+.v2-hero-label {
+  font-size: .82rem; font-weight: 650; letter-spacing: .05em;
+  text-transform: uppercase; color: rgba(255, 255, 255, .88);
+}
+.v2-hero-value {
+  font-size: clamp(1.75rem, 7vw, 2.2rem); font-weight: 800;
+  letter-spacing: -.02em; line-height: 1.15; margin: .3rem 0 .55rem;
+  overflow-wrap: anywhere;
+}
+.v2-hero .pos { color: #a7f3d0; }
+.v2-hero .neg { color: #fee2e2; }
+.v2-hero-pill {
+  display: inline-flex; align-items: center; gap: .35rem;
+  padding: .32rem .75rem; border-radius: 999px; font-size: .85rem;
+  font-weight: 650; color: #fff;
+  background: rgba(255, 255, 255, .16);
+  border: 1px solid rgba(255, 255, 255, .35);
+}
+.v2-hero-pill.pos { background: #bbf7d0; border-color: transparent; color: #14532d; }
+.v2-hero-pill.neg { background: #fecaca; border-color: transparent; color: #7f1d1d; }
+.v2-hero-subpills {
+  display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .85rem;
+}
+.v2-hero-subpill {
+  display: inline-flex; align-items: center; gap: .35rem;
+  padding: .38rem .8rem; border-radius: 999px; font-size: .85rem;
+  font-weight: 600; color: #fff;
+  background: rgba(255, 255, 255, .14);
+  border: 1px solid rgba(255, 255, 255, .28);
+}
+.v2-hero-subpill .pos { color: #a7f3d0; }
+.v2-hero-subpill .neg { color: #fee2e2; }
+
+/* Quick actions: 4 columns. At 390px: (358 - 3*9.6 gaps) / 4 =
+   82px per button; in the 496px desktop home column, ~114px. */
+.v2-quick { display: grid; grid-template-columns: repeat(4, 1fr); gap: .6rem; }
+.v2-quick-btn {
+  display: flex; flex-direction: column; align-items: center; gap: .45rem;
+  background: var(--card); border: none; border-radius: 16px;
+  padding: .85rem .25rem .75rem; box-shadow: var(--shadow-sm);
+  font-size: .78rem; font-weight: 650; color: var(--text);
+  min-width: 0; text-align: center;
+}
+.v2-quick-btn:hover { transform: translateY(-1px); box-shadow: var(--shadow); }
+.v2-quick-btn:active { transform: scale(.97); }
+.v2-quick-icon {
+  width: 44px; height: 44px; border-radius: 50%; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 1.2rem; line-height: 1;
+  background: var(--chip-bg, var(--chip-default-bg));
+  color: var(--chip-fg, var(--chip-default-fg));
+}
+/* Pastel palette per slot; an inline --chip-bg/--chip-fg from JS
+   overrides these defaults. */
+.v2-quick-btn:nth-child(1) { --chip-bg: #e0e7ff; --chip-fg: #4338ca; }
+.v2-quick-btn:nth-child(2) { --chip-bg: #ccfbf1; --chip-fg: #0f766e; }
+.v2-quick-btn:nth-child(3) { --chip-bg: #ffedd5; --chip-fg: #9a3412; }
+.v2-quick-btn:nth-child(4) { --chip-bg: #f3e8ff; --chip-fg: #7e22ce; }
+:root[data-theme="dark"] .v2-quick-btn:nth-child(1) { --chip-bg: #2a2f55; --chip-fg: #c7d2fe; }
+:root[data-theme="dark"] .v2-quick-btn:nth-child(2) { --chip-bg: #123f3a; --chip-fg: #5eead4; }
+:root[data-theme="dark"] .v2-quick-btn:nth-child(3) { --chip-bg: #4a2a12; --chip-fg: #fdba74; }
+:root[data-theme="dark"] .v2-quick-btn:nth-child(4) { --chip-bg: #3b2055; --chip-fg: #d8b4fe; }
+
+/* Section card with title-left / link-right head. */
+.v2-card, .v2-donut-card {
+  background: var(--card); border-radius: 20px; padding: 1.15rem 1.2rem;
+  box-shadow: var(--shadow-sm); margin: 1rem 0;
+}
+.v2-home-grid .v2-card, .v2-home-grid .v2-donut-card { margin: 0; }
+.v2-card-head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 1rem; margin-bottom: .8rem;
+}
+.v2-card-head h2, .v2-card-head .title {
+  margin: 0; font-size: 1.05rem; font-weight: 750; letter-spacing: -.01em;
+}
+.v2-card-link {
+  color: var(--accent); font-size: .88rem; font-weight: 650;
+  text-decoration: none; white-space: nowrap; flex: none;
+  background: none; border: none; box-shadow: none; padding: 0;
+}
+.v2-card-link:hover { text-decoration: underline; box-shadow: none; }
+
+/* Donut + legend: side by side, wrapping to stacked when the card
+   is too narrow (at 390px the card inner width is ~320px, so the
+   150px donut and 180px-min legend stack). */
+.v2-donut-wrap {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 1rem;
+}
+.v2-donut { width: min(180px, 55vw); height: auto; flex: none; display: block; }
+.v2-donut-center-label {
+  fill: var(--muted); font-size: 12px; font-weight: 600; text-anchor: middle;
+}
+.v2-donut-center-value {
+  fill: var(--text); font-size: 20px; font-weight: 800; text-anchor: middle;
+}
+.v2-legend { flex: 1 1 180px; min-width: 0; display: grid; gap: .45rem; }
+.v2-legend-pill {
+  display: flex; align-items: center; gap: .55rem;
+  background: var(--surface-2); border-radius: 999px;
+  padding: .45rem .8rem; font-size: .87rem; font-weight: 600;
+  min-width: 0;
+}
+.v2-legend-amount { margin-left: auto; font-weight: 700; }
+.v2-dot {
+  width: 10px; height: 10px; border-radius: 50%; flex: none;
+  background: var(--dot, var(--accent-bg));
+}
+
+/* Pastel icon chip (inline style sets --chip-bg / --chip-fg). */
+.v2-icon-chip {
+  width: 40px; height: 40px; border-radius: 12px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 1.15rem; line-height: 1;
+  background: var(--chip-bg, var(--chip-default-bg));
+  color: var(--chip-fg, var(--chip-default-fg));
+}
+
+/* Day / account-group cards: one white card, header + flat rows
+   inside separated by hairlines — no individual row card borders.
+   Small horizontal padding keeps the account grid wide: at 390px
+   the group-card inner width is 358 - 16 = 342px, so the title
+   column is 342 - 112 - 112 - 14.4 gaps - 11.2 row padding =
+   ~93px (wraps), Begin/End still fixed 112px and aligned. */
+.v2-day-card, .v2-group-card {
+  background: var(--card); border-radius: 20px; box-shadow: var(--shadow-sm);
+  padding: .4rem .5rem; margin: 0 0 1rem;
+}
+.v2-day-card .day-group-header {
+  position: static; background: transparent; margin: 0;
+  padding: .65rem .45rem .5rem; border-bottom: 1px solid var(--border);
+}
+.v2-day-card .row, .v2-group-card .row {
+  background: transparent; box-shadow: none; border-radius: 0;
+  margin: 0; padding: .7rem .45rem;
+}
+.v2-day-card .swipe-wrap, .v2-group-card .swipe-wrap {
+  margin: 0; border-radius: 0; border-bottom: 1px solid var(--border);
+}
+.v2-day-card .swipe-wrap:last-child,
+.v2-group-card .swipe-wrap:last-child { border-bottom: none; }
+.v2-day-card > .row, .v2-group-card > .row { border-bottom: 1px solid var(--border); }
+.v2-day-card > .row:last-child,
+.v2-group-card > .row:last-child { border-bottom: none; }
+.v2-group-card .account-group-head { margin-top: 0; padding-inline: .35rem; }
+.v2-group-card .account-grid-row { padding-inline: .35rem; }
+.v2-group-card .swipe-wrap .account-grid-row { background: var(--card); }
+.v2-day-card .empty, .v2-group-card .empty { padding: 1rem 0; }
+
+/* Month summary card: title + inflow/outflow columns. At 390px
+   each column is (358 - 36 padding - 16 gap) / 2 = 153px. */
+.v2-summary {
+  background: var(--card); border-radius: 20px; box-shadow: var(--shadow-sm);
+  padding: 1.15rem 1.2rem; margin: 1rem 0;
+}
+.v2-summary-title { margin: 0 0 .8rem; font-size: 1.05rem; font-weight: 750; }
+.v2-summary-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+.v2-summary-col { min-width: 0; }
+.v2-summary-col + .v2-summary-col {
+  border-left: 1px solid var(--border); padding-left: 1rem;
+}
+.v2-summary-label {
+  color: var(--muted); font-size: .78rem; font-weight: 650;
+  text-transform: uppercase; letter-spacing: .05em;
+}
+.v2-summary-value {
+  font-size: 1.3rem; font-weight: 800; letter-spacing: -.01em;
+  margin-top: .2rem; overflow-wrap: anywhere;
+}
+
+/* Filter chips */
+.v2-chips { display: flex; flex-wrap: wrap; gap: .5rem; margin: .8rem 0; }
+.v2-chip {
+  border: 1px solid var(--border); background: var(--card); color: var(--text);
+  border-radius: 999px; padding: .45rem .9rem; font-size: .9rem;
+  font-weight: 650; cursor: pointer; box-shadow: none; white-space: nowrap;
+}
+.v2-chip:hover { border-color: var(--border-strong); box-shadow: var(--shadow-sm); }
+.v2-chip.active {
+  background: var(--accent-bg); border-color: var(--accent-bg); color: #fff;
+  box-shadow: 0 4px 14px rgba(79, 70, 229, .32);
+}
+
+/* Bottom nav: mobile only, 5 slots. At 390px the inner width is
+   390 - 16 padding = 374px; the raised Add slot takes 56px, the
+   other four share (374 - 56) / 4 = 79.5px each. */
+.v2-bottom-nav { display: none; }
+.v2-more-backdrop {
+  position: fixed; inset: 0; z-index: 60;
+  background: rgba(15, 16, 40, .45);
+}
+.v2-more-sheet {
+  position: fixed; z-index: 61; left: 50%; top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(420px, 92vw); max-height: 86dvh; overflow: auto;
+  background: var(--card); border-radius: 20px; padding: .6rem;
+  box-shadow: 0 24px 64px rgba(10, 10, 40, .35);
+}
+.v2-more-item {
+  display: flex; width: 100%; align-items: center; gap: .7rem;
+  text-align: left; background: transparent; border: none;
+  border-radius: 14px; box-shadow: none; padding: .8rem .9rem;
+  font-size: 1rem; font-weight: 600; color: var(--text); cursor: pointer;
+}
+.v2-more-item:hover { background: var(--surface-2); box-shadow: none; }
+.v2-more-item.active { color: var(--accent); }
+body:has(#app[hidden]) .v2-bottom-nav,
+body:has(#app[hidden]) .v2-more-sheet,
+body:has(#app[hidden]) .v2-more-backdrop { display: none; }
+
+/* ---------- Small screens ---------- */
+@media (max-width: 700px) {
+  /* Shared fixed Begin/End widths so every row aligns (auto widths
+     made each row ragged; 95px overflowed 7-figure balances).
+     112px fits HK$3,504,776.26 at the smaller amount font below. */
+  .account-grid-row {
+    grid-template-columns: minmax(0, 1fr) 112px 112px; gap: .45rem;
+  }
+  .account-grid-row .amount { font-size: .78rem; letter-spacing: -.02em; }
+  .account-grid-row .title, .account-grid-row .day-title {
+    font-size: .92rem; white-space: normal; overflow-wrap: anywhere;
+  }
+
+  /* Bottom nav replaces the top pill tabs on phones. */
+  nav#tabs { display: none; }
+  .v2-bottom-nav {
+    display: flex; align-items: flex-end; gap: .25rem;
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 50;
+    background: var(--nav-bg); backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-top: 1px solid var(--border);
+    padding: .45rem .5rem calc(.45rem + env(safe-area-inset-bottom));
+  }
+  .v2-nav-btn {
+    flex: 1 1 0; min-width: 0; display: flex; flex-direction: column;
+    align-items: center; gap: .15rem; background: transparent;
+    border: none; box-shadow: none; border-radius: 14px;
+    padding: .35rem .1rem; color: var(--muted);
+    font-size: .68rem; font-weight: 650; line-height: 1.15;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .v2-nav-btn:hover { box-shadow: none; color: var(--text); }
+  .v2-nav-btn > :first-child, .v2-nav-icon { font-size: 1.25rem; line-height: 1.1; }
+  .v2-nav-btn.active { color: var(--accent); }
+  .v2-nav-add {
+    flex: 0 0 56px; width: 56px; height: 56px; align-self: center;
+    display: inline-flex; align-items: center; justify-content: center;
+    border: none; border-radius: 19px; cursor: pointer;
+    background: linear-gradient(135deg, #4338ca, #4f46e5 55%, #7c3aed);
+    color: #fff; font-size: 1.7rem; font-weight: 600; line-height: 1;
+    transform: translateY(-14px);
+    box-shadow: 0 10px 24px rgba(79, 70, 229, .45);
+  }
+  .v2-nav-add:active { transform: translateY(-14px) scale(.96); }
+  /* Content clears the fixed nav (bar ~68px + raised Add overhang). */
+  body { padding-bottom: calc(86px + env(safe-area-inset-bottom)); }
+  main { padding-bottom: 1.5rem; }
+
+  /* More sheet docks above the bottom nav on phones. */
+  .v2-more-sheet {
+    left: .75rem; right: .75rem; top: auto; width: auto;
+    transform: none;
+    bottom: calc(84px + env(safe-area-inset-bottom));
+  }
+
+  /* Dialog becomes a bottom sheet. */
+  dialog {
+    width: 100vw; max-width: 100vw; margin: auto auto 0;
+    border-radius: 20px 20px 0 0; max-height: 92dvh; overflow: auto;
+    padding: 1.3rem 1.2rem calc(1.2rem + env(safe-area-inset-bottom));
+  }
+}
+@media (max-width: 560px) {
+  .bar-row { grid-template-columns: 90px 1fr 90px; }
+  .card .value { font-size: 1.25rem; }
+  /* Rows stack: full-width wording first, amount + buttons below,
+     so titles/meta are never truncated on a phone. (Rows carrying
+     a .v2-icon-chip keep the chip beside the wording: the chip and
+     .grow share the first line, amount wraps below.) */
+  .row { flex-wrap: wrap; }
+  .row .grow { flex: 1 1 100%; }
+  .row:has(> .v2-icon-chip) .grow { flex: 1 1 0; }
+  .row .title { white-space: normal; overflow: visible;
+    text-overflow: clip; overflow-wrap: anywhere; }
+  .row .meta { overflow-wrap: anywhere; }
+  .row .amount { margin-right: auto; text-align: left; }
+  .row:has(> .v2-icon-chip) .amount { margin-left: calc(40px + .75rem); }
+  .day-group-header .day-totals { white-space: normal; }
+  .account-grid-row .title { white-space: normal; overflow: visible;
+    text-overflow: clip; overflow-wrap: anywhere; }
+  th, td { padding: .5rem .45rem; font-size: .9rem; }
+  .v2-donut { width: min(150px, 55vw); }
+  .v2-hero { padding: 1.2rem 1.15rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; }
+}
+
+/* Integration: account name cell with icon chip (Accounts grid),
+   and flat rows inside generic v2 cards (Recent / recurring). */
+.v2-acct-name { display: flex; align-items: center; gap: .55rem; min-width: 0; }
+.v2-acct-name .v2-icon-chip { flex: none; }
+.v2-card .swipe-wrap { margin: 0; border-radius: 0;
+  border-bottom: 1px solid var(--border); }
+.v2-card .swipe-wrap:last-child { border-bottom: none; }
+.v2-card .row { background: transparent; box-shadow: none;
+  border-radius: 0; margin: 0; padding: .7rem .2rem; }
+@media (max-width: 700px) {
+  /* Chip + name in the ~93px title column: smaller chip so names
+     wrap less; Begin/End columns stay fixed 112px. */
+  .v2-acct-name .v2-icon-chip { width: 30px; height: 30px;
+    border-radius: 9px; font-size: .85rem; }
+  .v2-acct-name { gap: .4rem; }
+}

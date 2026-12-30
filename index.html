@@ -21,11 +21,34 @@
   }
   document.documentElement.dataset.theme = theme;
   document.documentElement.style.colorScheme = theme;
+  /* UI version: v2 (new design) is the default. The old version is
+     launchable from the startup page ("Old version" button) or
+     ?ui=old; the choice persists in localStorage so it survives the
+     OAuth redirect back to this page (redirect_uri is registered
+     for the root/index.html only, so both UIs share this shell and
+     the same Drive data). ?ui=new switches back. */
+  var params = new URLSearchParams(location.search);
+  var uiParam = params.get("ui");
+  var ui = null;
+  try {
+    if (uiParam === "old" || uiParam === "new") {
+      ui = uiParam;
+      localStorage.setItem("met-ui", ui);
+    } else {
+      ui = localStorage.getItem("met-ui");
+    }
+  } catch (e) {}
+  if (ui !== "old" && ui !== "new") ui = "new";
+  window.__metUi = ui;
+  document.documentElement.dataset.ui = ui;
   var meta = document.getElementById("theme-color");
-  if (meta) meta.content = theme === "dark" ? "#121417" : "#f6f7f9";
-  var bust = new URLSearchParams(location.search).get("_r");
+  if (meta) meta.content = theme === "dark"
+    ? (ui === "new" ? "#13131d" : "#121417")
+    : (ui === "new" ? "#f4f4f8" : "#f6f7f9");
+  var bust = params.get("_r");
   window.__metAssetQuery = bust ? "?_r=" + encodeURIComponent(bust) : "";
-  document.write('<link rel="stylesheet" href="styles.css' +
+  document.write('<link rel="stylesheet" href="' +
+    (ui === "new" ? "styles-v2.css" : "styles.css") +
     window.__metAssetQuery + '">');
 })();
 </script>
@@ -64,6 +87,7 @@
      No personal data is bundled with this app.</p>
   <button id="signin-btn" type="button" class="primary">Sign in with Google</button>
   <button id="demo-btn" type="button">Use local demo instead</button>
+  <button id="ui-switch-btn" type="button">Old version</button>
   <p id="signin-error" class="error"></p>
 </section>
 
@@ -205,6 +229,13 @@
       refills the transactions into the new files when you tell it
       "refill".</p>
     <p class="hint" id="storage-info"></p>
+    <h2>Interface</h2>
+    <div class="toolbar">
+      <button id="ui-switch-settings-btn" type="button">Old version</button>
+    </div>
+    <p class="hint">Switch between the new design and the old version.
+      Both use the same Google Drive data; the choice is remembered
+      on this device.</p>
   </section>
 </main>
 
@@ -223,7 +254,9 @@
 <script>
 /* Carry the force-reload cache-bust param onto the JS assets too. */
 document.write('<script src="config.js' + window.__metAssetQuery + '"><\/script>');
-document.write('<script src="app.js' + window.__metAssetQuery + '"><\/script>');
+document.write('<script src="' +
+  (window.__metUi === "new" ? "app-v2.js" : "app.js") +
+  window.__metAssetQuery + '"><\/script>');
 </script>
 </body>
 </html>
