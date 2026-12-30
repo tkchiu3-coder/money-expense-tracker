@@ -53,7 +53,7 @@
   <section id="tab-transactions" class="tab">
     <!-- Month row on top, then category filter + Add on one row
          (category bar is Transactions-only; app.js toggles hidden),
-         then search + account filter. -->
+         then account filter + search. -->
     <div class="toolbar tx-row">
       <label>Month
         <button id="tx-month-prev-year" type="button" title="Previous year">«</button>
@@ -69,8 +69,8 @@
       <span id="category-summary" class="hint"></span>
     </div>
     <div class="toolbar tx-row">
-      <input id="tx-search" type="search" placeholder="Search note / category" aria-label="Search note or category, this month">
       <select id="tx-filter-account" aria-label="Account filter"><option value="">All accounts</option></select>
+      <input id="tx-search" type="search" placeholder="Search note / category" aria-label="Search note or category, this month">
     </div>
     <div id="tx-list"></div>
   </section>
