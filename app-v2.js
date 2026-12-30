@@ -3480,6 +3480,147 @@ function endSwipe(e, cancelled) {
 document.addEventListener("pointerup", (e) => endSwipe(e, false));
 document.addEventListener("pointercancel", (e) => endSwipe(e, true));
 
+/* ---- Swipe left/right to change view ----
+   Swipe left = next view, swipe right = previous view, in tab
+   order, stopping at both ends (no wrap). Register counts as the
+   Accounts position. The gesture only starts on non-interactive
+   areas — header, summary hero, section/day/group titles, cards,
+   empty background, screen edges of those areas — never on item
+   rows (their swipe-left is delete), buttons/inputs/selects,
+   the drag handle, charts, horizontally scrolling areas, or
+   while a dialog / month picker / More sheet is open. Vertical
+   movement cancels it, so page scrolling is untouched. The
+   switch itself clicks the matching #tabs button, reusing the
+   existing tab handler (active states, bottom nav, renders,
+   Overview Protected reset). */
+/* view-swipe:start (pure helpers, unit-tested under node) */
+const VIEW_SWIPE_ORDER = ["overview", "transactions", "accounts",
+  "reports", "cashflow", "forecast", "settings"];
+const VIEW_SWIPE_MIN_PX = 60;
+function viewSwipeTarget(tab, dx) {
+  if (Math.abs(dx) < VIEW_SWIPE_MIN_PX) return null;
+  const i = VIEW_SWIPE_ORDER.indexOf(
+    tab === "register" ? "accounts" : tab);
+  if (i < 0) return null;
+  const j = i + (dx < 0 ? 1 : -1);
+  return j >= 0 && j < VIEW_SWIPE_ORDER.length
+    ? VIEW_SWIPE_ORDER[j] : null;
+}
+function viewSwipeClassify(dx, dy) {
+  if (Math.abs(dy) > 14 && Math.abs(dy) >= Math.abs(dx))
+    return "vertical";
+  if (Math.abs(dx) >= 18 && Math.abs(dx) > Math.abs(dy) * 1.8)
+    return "horizontal";
+  return "pending";
+}
+function viewSwipeStartAllowed(f) {
+  return !!(f && f.appVisible && !f.dialogOpen && !f.interactive &&
+    !f.row && !f.chart && !f.horizontalScroll && !f.hasSelection);
+}
+/* view-swipe:end */
+let viewSwipe = null;
+function viewSwipeCurrentTab() {
+  const sec = document.querySelector(".tab.active");
+  return sec ? sec.id.replace(/^tab-/, "") : null;
+}
+function viewSwipeInHScroll(el) {
+  for (let n = el; n && n !== document.body; n = n.parentElement) {
+    if (n.scrollWidth > n.clientWidth + 4) {
+      const ox = getComputedStyle(n).overflowX;
+      if (ox === "auto" || ox === "scroll") return true;
+    }
+  }
+  return false;
+}
+function viewSwipeCleanup(snap) {
+  const vs = viewSwipe;
+  viewSwipe = null;
+  document.body.classList.remove("view-swiping");
+  if (!vs || !vs.section) return;
+  const sec = vs.section;
+  if (snap && vs.engaged && sec.isConnected) {
+    sec.classList.add("view-swipe-snap");
+    sec.style.transform = "";
+    sec.style.opacity = "";
+    setTimeout(() => sec.classList.remove(
+      "view-swipe-snap", "view-swipe-drag"), 220);
+  } else {
+    sec.classList.remove("view-swipe-snap", "view-swipe-drag");
+    sec.style.transform = "";
+    sec.style.opacity = "";
+  }
+}
+document.addEventListener("pointerdown", (e) => {
+  if (viewSwipe) { viewSwipeCleanup(true); return; } // 2nd finger
+  if (!state || (e.pointerType === "mouse" && e.button !== 0)) return;
+  const t = e.target;
+  if (!t || !t.closest) return;
+  const app = $("#app");
+  const sel = window.getSelection && window.getSelection();
+  const allowed = viewSwipeStartAllowed({
+    appVisible: !!(app && !app.hidden),
+    dialogOpen: !!document.querySelector(
+      "dialog[open], .v2-more-sheet:not([hidden])"),
+    interactive: !!t.closest("button, input, select, textarea, a, " +
+      "label, [contenteditable='true'], [data-action], " +
+      "[data-drag-handle], #tabs, .v2-bottom-nav, .v2-more-sheet, " +
+      ".v2-more-backdrop, dialog"),
+    row: !!t.closest(".swipe-wrap"),
+    chart: !!t.closest("#cf-chart, .cf-svg, .v2-donut, svg, canvas"),
+    horizontalScroll: viewSwipeInHScroll(t),
+    hasSelection: !!(sel && !sel.isCollapsed)
+  });
+  if (!allowed) return;
+  viewSwipe = {id: e.pointerId, startX: e.clientX, startY: e.clientY,
+    dx: 0, engaged: false,
+    section: document.querySelector(".tab.active")};
+});
+document.addEventListener("pointermove", (e) => {
+  const vs = viewSwipe;
+  if (!vs || e.pointerId !== vs.id) return;
+  const dx = e.clientX - vs.startX, dy = e.clientY - vs.startY;
+  const kind = viewSwipeClassify(dx, dy);
+  if (!vs.engaged) {
+    if (kind === "vertical") { viewSwipeCleanup(false); return; }
+    if (kind !== "horizontal") return;
+    vs.engaged = true;
+    document.body.classList.add("view-swiping");
+    if (vs.section) vs.section.classList.add("view-swipe-drag");
+  }
+  vs.dx = dx;
+  if (vs.section && vs.section.isConnected) {
+    // Follow the finger at quarter rate, capped: a hint, not a drag.
+    const shift = Math.max(-48, Math.min(48, dx * 0.25));
+    vs.section.style.transform = "translateX(" + shift + "px)";
+    vs.section.style.opacity =
+      String(1 - Math.min(0.25, Math.abs(dx) / 480));
+  }
+});
+function endViewSwipe(e, cancelled) {
+  const vs = viewSwipe;
+  if (!vs || e.pointerId !== vs.id) return;
+  const dx = e.clientX - vs.startX, dy = e.clientY - vs.startY;
+  const target = !cancelled && vs.engaged &&
+    viewSwipeClassify(dx, dy) !== "vertical"
+    ? viewSwipeTarget(viewSwipeCurrentTab(), dx) : null;
+  if (vs.engaged) suppressSwipeClickUntil = Date.now() + 400;
+  viewSwipeCleanup(!target);
+  if (!target) return;
+  const btn = document.querySelector(
+    '#tabs [data-tab="' + target + '"]');
+  if (!btn) return;
+  btn.click();
+  const sec = document.querySelector(".tab.active");
+  if (sec) {
+    const cls = dx < 0
+      ? "view-enter-from-right" : "view-enter-from-left";
+    sec.classList.add(cls);
+    setTimeout(() => sec.classList.remove(cls), 280);
+  }
+}
+document.addEventListener("pointerup", (e) => endViewSwipe(e, false));
+document.addEventListener("pointercancel", (e) => endViewSwipe(e, true));
+
 /* ---- Account drag-and-drop (Overview, Protected OFF only) ----
    Drag starts only from the ⠿ handle (touch-action:none), so row
    click-edit, swipe-delete and page scroll are never hijacked.

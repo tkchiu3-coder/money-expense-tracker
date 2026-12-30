@@ -121,6 +121,11 @@ negative when money is owed (derived: opening balance + sum of
 - Overview **Protected** (on by default): clicking an account opens
   its Account Register; turn Protected off to edit/delete accounts
   or reorder them.
+- Swipe left/right on a non-interactive area (header, summary card,
+  titles, background) to move to the next/previous view in tab
+  order (stops at both ends; Register counts as Accounts). Rows
+  keep swipe-left-to-delete; buttons, inputs, charts and dialogs
+  never trigger it.
 - Account order (v2 UI): with Overview **Protected** off, drag an
   account by its ⠿ handle to reorder within its Cash/Credit/Bank
   group, or drop it into another group to change its type (credit
