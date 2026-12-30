@@ -53,6 +53,12 @@ negative when money is owed (derived: opening balance + sum of
   `localStorage` (`met-ui`) so it survives the OAuth redirect; both
   UIs read/write the identical Drive index + monthly files.
 - `config.js` — set `GOOGLE_CLIENT_ID` here (empty = local demo mode)
+- `manifest.webmanifest`, `apple-touch-icon.png`, `icon-192.png`,
+  `icon-512.png`, `icon-maskable-512.png`, `favicon.svg`,
+  `favicon-32.png`, `favicon-16.png` — installable web-app icon
+  (indigo gradient donut + $) for iOS/Android home-screen shortcuts.
+  An existing home-screen shortcut must be deleted and re-added to
+  pick up a new icon.
 - No seed/personal data file: this repo is public, so account names,
   balances and transactions must never be committed here. `.gitignore`
   blocks `seed.js` and data JSON as a safeguard.
