@@ -1246,3 +1246,65 @@ button:not(.icon-btn):not(.v2-nav-btn):not(.v2-nav-add):not(.v2-quick-btn):not(.
   display: inline-flex; align-items: center; justify-content: center;
   line-height: 1; padding-top: 0; padding-bottom: 0;
 }
+
+/* Summary stat cards (Reports Spent/Income/Saved, Cash Flow
+   Start/End/Change/Range, Forecast pace/horizons): same indigo
+   gradient hero language as Transactions/Accounts — one gradient
+   container, glass sub-cards, white text. .cards/.card are used
+   only by those three summary blocks. At 390px the inner width is
+   358 - 38.4 padding = ~320px, so minmax(140px,1fr) gives two
+   ~154px columns instead of one tall stack. */
+.cards {
+  position: relative; overflow: hidden; color: #fff;
+  background: linear-gradient(135deg, #4338ca 0%, #4f46e5 48%, #7c3aed 100%);
+  border-radius: 20px; padding: 1.15rem 1.2rem; margin: 1rem 0;
+  box-shadow: 0 14px 34px rgba(79, 70, 229, .38);
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: .7rem;
+}
+.cards::before, .cards::after {
+  content: ""; position: absolute; border-radius: 50%;
+  background: rgba(255, 255, 255, .12); pointer-events: none;
+}
+.cards::before { width: 200px; height: 200px; top: -110px; right: -50px; }
+.cards::after { width: 120px; height: 120px; bottom: -70px; right: 80px;
+  background: rgba(255, 255, 255, .08); }
+.cards > * { position: relative; z-index: 1; }
+.cards .card {
+  min-width: 0; border-radius: 16px; padding: .8rem .9rem;
+  background: rgba(255, 255, 255, .10);
+  border: 1px solid rgba(255, 255, 255, .28);
+  box-shadow: none;
+}
+.cards .card .label { color: rgba(255, 255, 255, .88); }
+.cards .card .value {
+  color: #fff; font-size: clamp(1.05rem, 5vw, 1.3rem); font-weight: 800;
+  margin-top: .35rem; overflow-wrap: anywhere;
+}
+.cards .card .sub { color: rgba(255, 255, 255, .88); margin-top: .25rem;
+  overflow-wrap: anywhere; }
+.cards .pos { color: #a7f3d0; }
+.cards .neg { color: #fee2e2; }
+
+/* Register Begin/End summary: same gradient hero treatment
+   (was a plain text strip with a hairline). */
+.account-totals {
+  position: relative; overflow: hidden; color: #fff;
+  background: linear-gradient(135deg, #4338ca 0%, #4f46e5 48%, #7c3aed 100%);
+  border: none; border-radius: 20px;
+  padding: 1.15rem 1.2rem; margin: .5rem 0 1rem;
+  box-shadow: 0 14px 34px rgba(79, 70, 229, .38);
+}
+.account-totals::before {
+  content: ""; position: absolute; border-radius: 50%;
+  width: 180px; height: 180px; top: -100px; right: -50px;
+  background: rgba(255, 255, 255, .12); pointer-events: none;
+}
+.account-totals > * { position: relative; z-index: 1; min-width: 0; }
+.account-totals .day-title { font-size: 1.05rem; overflow-wrap: anywhere; }
+.account-totals .meta { color: rgba(255, 255, 255, .88); }
+.account-totals .day-totals {
+  color: #fff; white-space: normal; overflow-wrap: anywhere;
+}
+.account-totals .pos { color: #a7f3d0; }
+.account-totals .neg { color: #fee2e2; }
