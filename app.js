@@ -1258,7 +1258,7 @@ function renderAccounts() {
         ${accountsShowArchived ? "checked" : ""}>
       <span class="slider"></span></span>
     </label>` : "";
-  const groups = [["cash", "Cash"], ["bank", "Bank"], ["credit", "Credit"]];
+  const groups = [["cash", "Cash"], ["credit", "Credit"], ["bank", "Bank"]];
   const knownTypes = new Set(groups.map(([t]) => t));
   const otherAccounts = state.accounts.filter((a) => !knownTypes.has(a.type));
   if (otherAccounts.length) groups.push(["other", "Other"]);
@@ -1464,7 +1464,7 @@ function renderTransactions() {
   }
   const sel = $("#tx-filter-account");
   const current = sel.value;
-  sel.innerHTML = '<option value="">All accounts</option>' + state.accounts
+  sel.innerHTML = '<option value="">All accounts</option>' + orderedAccounts()
     .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
   sel.value = current;
 }
@@ -1672,7 +1672,7 @@ function renderCashFlow() {
   if (cfFrom > cfTo) [cfFrom, cfTo] = [cfTo, cfFrom];
   const sel = $("#cf-account");
   const selCurrent = sel.value;
-  sel.innerHTML = '<option value="">All Accounts</option>' + state.accounts
+  sel.innerHTML = '<option value="">All Accounts</option>' + orderedAccounts()
     .map((a) => `<option value="${a.id}">${esc(a.name)} (${esc(a.currency)})</option>`).join("");
   sel.value = cfAccountId || selCurrent || "";
   cfAccountId = sel.value;
@@ -1952,7 +1952,17 @@ function openForm(title, fields, onSubmit, onOpen) {
   if (onOpen) onOpen(form);
 }
 
-const accountOptions = (selected) => state.accounts.map((a) =>
+/* Selector order everywhere: Cash -> Credit -> Bank, then the
+   saved sortOrder (set by drag-reorder in the new UI), then name. */
+function orderedAccounts() {
+  const rank = {cash: 0, credit: 1, bank: 2};
+  return [...state.accounts].sort((x, y) =>
+    ((rank[x.type] ?? 3) - (rank[y.type] ?? 3)) ||
+    ((x.sortOrder ?? Infinity) - (y.sortOrder ?? Infinity)) ||
+    x.name.localeCompare(y.name, undefined,
+      {sensitivity: "base", numeric: true}));
+}
+const accountOptions = (selected) => orderedAccounts().map((a) =>
   ({value: a.id, label: a.name + " (" + a.currency + ")"}));
 const currencyOptions = () => CURRENCIES.slice();
 
@@ -2072,7 +2082,7 @@ function accountForm(existing) {
   openForm(existing ? "Edit account" : "Add account", [
     {name: "name", label: "Name", value: a.name || "", required: true},
     {name: "type", label: "Type", type: "select", value: a.type,
-     options: ["cash", "bank", "credit"]},
+     options: ["cash", "credit", "bank"]},
     {name: "currency", label: "Currency", type: "select", value: a.currency,
      options: currencyOptions()},
     {name: "opening", label: "Opening balance (credit: negative = amount owed)",
@@ -2822,7 +2832,7 @@ function handleItemAction(action, id, btn) {
     } else overviewArchivedExpanded.add(type);
     renderOverview();
   } else if (action === "toggle-all-archived") {
-    const types = ["bank", "credit", "cash"].filter((type) =>
+    const types = ["cash", "credit", "bank"].filter((type) =>
       state.accounts.some((a) => a.type === type && /^z/i.test(a.name.trim())));
     const allExpanded = types.every((t) => overviewArchivedExpanded.has(t));
     overviewArchivedExpanded.clear();

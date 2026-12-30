@@ -119,10 +119,10 @@
          (category bar is Transactions-only; app.js toggles hidden),
          then account filter + search, chips and the list. -->
     <div class="toolbar tx-row">
-      <label>Month
+      <label aria-label="Month">
         <button id="tx-month-prev-year" type="button" title="Previous year">«</button>
         <button id="tx-month-prev" type="button" title="Previous month">‹</button>
-        <button id="tx-month" type="button" class="month-field" aria-haspopup="dialog" title="Choose month"></button>
+        <button id="tx-month" type="button" class="month-field" aria-haspopup="dialog" aria-label="Month" title="Choose month"></button>
         <button id="tx-month-next" type="button" title="Next month">›</button>
         <button id="tx-month-next-year" type="button" title="Next year">»</button>
       </label>
@@ -142,10 +142,10 @@
 
   <section id="tab-accounts" class="tab">
     <div class="toolbar acct-row">
-      <label>Month
+      <label aria-label="Month">
         <button id="account-month-prev-year" type="button" title="Previous year">«</button>
         <button id="account-month-prev" type="button" title="Previous month">‹</button>
-        <button id="account-month" type="button" class="month-field" aria-haspopup="dialog" title="Choose month"></button>
+        <button id="account-month" type="button" class="month-field" aria-haspopup="dialog" aria-label="Month" title="Choose month"></button>
         <button id="account-month-next" type="button" title="Next month">›</button>
         <button id="account-month-next-year" type="button" title="Next year">»</button>
       </label>
@@ -159,14 +159,16 @@
   </section>
 
   <section id="tab-register" class="tab">
-    <div class="toolbar">
+    <div class="toolbar register-head">
       <button id="register-back" type="button">‹ Accounts</button>
       <h2 class="register-title">Account Register</h2>
       <label>Account <select id="register-account"></select></label>
-      <label>Month
+    </div>
+    <div class="toolbar tx-row register-month-row">
+      <label aria-label="Month">
         <button id="register-month-prev-year" type="button" title="Previous year">«</button>
         <button id="register-month-prev" type="button" title="Previous month">‹</button>
-        <button id="register-month" type="button" class="month-field" aria-haspopup="dialog" title="Choose month"></button>
+        <button id="register-month" type="button" class="month-field" aria-haspopup="dialog" aria-label="Month" title="Choose month"></button>
         <button id="register-month-next" type="button" title="Next month">›</button>
         <button id="register-month-next-year" type="button" title="Next year">»</button>
       </label>
@@ -177,10 +179,10 @@
 
   <section id="tab-reports" class="tab">
     <div class="toolbar">
-      <label>Month
+      <label aria-label="Month">
         <button id="report-month-prev-year" type="button" title="Previous year">«</button>
         <button id="report-month-prev" type="button" title="Previous month">‹</button>
-        <button id="report-month" type="button" class="month-field" aria-haspopup="dialog" title="Choose month"></button>
+        <button id="report-month" type="button" class="month-field" aria-haspopup="dialog" aria-label="Month" title="Choose month"></button>
         <button id="report-month-next" type="button" title="Next month">›</button>
         <button id="report-month-next-year" type="button" title="Next year">»</button>
       </label>

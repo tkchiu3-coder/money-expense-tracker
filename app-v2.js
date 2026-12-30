@@ -1655,7 +1655,7 @@ function renderAccounts() {
         ${accountsShowArchived ? "checked" : ""}>
       <span class="slider"></span></span>
     </label>` : "";
-  const groups = [["cash", "Cash"], ["bank", "Bank"], ["credit", "Credit"]];
+  const groups = [["cash", "Cash"], ["credit", "Credit"], ["bank", "Bank"]];
   const knownTypes = new Set(groups.map(([t]) => t));
   const otherAccounts = state.accounts.filter((a) => !knownTypes.has(a.type));
   if (otherAccounts.length) groups.push(["other", "Other"]);
@@ -2534,7 +2534,7 @@ function accountForm(existing) {
   openForm(existing ? "Edit account" : "Add account", [
     {name: "name", label: "Name", value: a.name || "", required: true},
     {name: "type", label: "Type", type: "select", value: a.type,
-     options: ["cash", "bank", "credit"]},
+     options: ["cash", "credit", "bank"]},
     {name: "currency", label: "Currency", type: "select", value: a.currency,
      options: currencyOptions()},
     {name: "opening", label: "Opening balance (credit: negative = amount owed)",
@@ -3297,7 +3297,7 @@ function handleItemAction(action, id, btn) {
     } else overviewArchivedExpanded.add(type);
     renderOverview();
   } else if (action === "toggle-all-archived") {
-    const types = ["bank", "credit", "cash"].filter((type) =>
+    const types = ["cash", "credit", "bank"].filter((type) =>
       state.accounts.some((a) => a.type === type && /^z/i.test(a.name.trim())));
     const allExpanded = types.every((t) => overviewArchivedExpanded.has(t));
     overviewArchivedExpanded.clear();
