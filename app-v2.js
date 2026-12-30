@@ -52,6 +52,8 @@ let driveMeta = null;      // index file {modifiedTime, version} as loaded/saved
 let accessToken = null;
 let tokenExpiry = 0;
 let pendingSave = null;
+let lastSyncedIndexJson = null; // index content as loaded/last saved by us
+let changeGen = 0; // bumped on every mutation, for save coalescing
 
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
@@ -614,7 +616,7 @@ async function createDriveFile(name, content) {
     {method: "POST",
      headers: {"Content-Type": "multipart/related; boundary=" + boundary},
      body});
-  return resp.json();
+  return completeMeta(await resp.json());
 }
 
 async function updateDriveFile(fileId, content) {
@@ -624,7 +626,16 @@ async function updateDriveFile(fileId, content) {
     {method: "PATCH",
      headers: {"Content-Type": "application/json"},
      body: JSON.stringify(content, null, 2)});
-  return resp.json();
+  return completeMeta(await resp.json());
+}
+/* Upload responses do not always carry version/modifiedTime; without
+   them the next save's conflict check compares against undefined and
+   reports our own save as an external change. Fetch the real meta. */
+async function completeMeta(meta) {
+  if (meta && meta.id && (meta.version == null || !meta.modifiedTime)) {
+    try { return await fetchMeta(meta.id); } catch (e) { /* keep partial */ }
+  }
+  return meta;
 }
 
 async function fetchMeta(fileId) {
@@ -633,9 +644,53 @@ async function fetchMeta(fileId) {
   return resp.json();
 }
 
-const metaChanged = (meta, known) => !!known &&
-  (String(meta.version) !== String(known.version) ||
-   meta.modifiedTime !== known.modifiedTime);
+/* save-merge:start (pure helpers, unit-tested under node) */
+/* Version is authoritative when both sides have it; modifiedTime
+   precision/format can differ between upload and metadata responses,
+   so never OR the two (that flagged our own saves as conflicts). */
+const metaChanged = (meta, known) => {
+  if (!known || !meta) return false;
+  if (meta.version != null && known.version != null)
+    return String(meta.version) !== String(known.version);
+  if (meta.modifiedTime && known.modifiedTime)
+    return meta.modifiedTime !== known.modifiedTime;
+  return false;
+};
+const stripOrderType = (index) => {
+  const c = JSON.parse(JSON.stringify(index || {}));
+  for (const a of c.accounts || []) {
+    delete a.sortOrder; delete a.type; delete a.balanceCents;
+  }
+  return c;
+};
+/* Can local changes be reapplied on top of a newer remote index?
+   Yes when local index edits are only account order/type plus the
+   aggregates of locally-dirty months (tx edits), and the remote did
+   not touch those same months. Anything else is a real conflict. */
+function canMergeIndex(base, local, remote, dirtyMonthKeys) {
+  if (!base || !local || !remote) return false;
+  const clean = (idx) => {
+    const c = stripOrderType(idx);
+    for (const mk of dirtyMonthKeys) delete (c.months || {})[mk];
+    delete c.nextTransactionId; delete c.categories;
+    return JSON.stringify(c);
+  };
+  if (clean(local) !== clean(base)) return false;
+  for (const mk of dirtyMonthKeys) {
+    if (JSON.stringify((remote.months || {})[mk] || null) !==
+        JSON.stringify((base.months || {})[mk] || null)) return false;
+  }
+  return true;
+}
+function applyLocalOrderType(remote, local) {
+  const byId = new Map((local.accounts || []).map((a) => [a.id, a]));
+  for (const a of remote.accounts || []) {
+    const l = byId.get(a.id);
+    if (l) { a.sortOrder = l.sortOrder; a.type = l.type; }
+  }
+  return remote;
+}
+/* save-merge:end */
 
 /* Load one month's transactions on demand (cached). A month with no
    index entry / no file yet loads as empty and its file is only created
@@ -654,6 +709,7 @@ function loadMonth(mk) {
     const [raw, meta] = await Promise.all([
       downloadJsonFile(entry.fileId), fetchMeta(entry.fileId)]);
     const cached = {transactions: (raw && raw.transactions) || [],
+      syncedJson: JSON.stringify((raw && raw.transactions) || []),
       fileId: entry.fileId, meta,
       needsRefill: !!(raw && raw.needsRefill) || !!entry.needsRefill};
     monthCache.set(mk, cached);
@@ -759,7 +815,9 @@ async function doRepairMonthFilesAccess(monthKeys) {
     repaired.push(mk);
   }
   recomputeBalances(state);
-  driveMeta = await updateDriveFile(driveFileId, state);
+  { const snap = JSON.stringify(state);
+    driveMeta = await updateDriveFile(driveFileId, state);
+    lastSyncedIndexJson = snap; }
   indexDirty = false;
   hideConflict();
   renderAll();
@@ -803,7 +861,9 @@ function ensureCurrentAndNextMonthFiles() {
     }
     if (changed) {
       recomputeBalances(state);
-      driveMeta = await updateDriveFile(driveFileId, state);
+      { const snap = JSON.stringify(state);
+    driveMeta = await updateDriveFile(driveFileId, state);
+    lastSyncedIndexJson = snap; }
       renderAll();
     }
   });
@@ -822,47 +882,97 @@ function saveToDrive(force = false) {
   saveChain = run.catch(() => {});
   return run;
 }
-async function doSaveToDrive(force = false) {
-  if (!driveFileId) throw new Error("No Drive file yet — sign in first.");
-  const monthsToSave = [...dirtyMonths];
-  if (!force) {
-    const checks = [];
-    if (indexDirty || monthsToSave.length) {
-      checks.push(fetchMeta(driveFileId).then((meta) => ({meta, known: driveMeta})));
-    }
-    for (const mk of monthsToSave) {
-      const cached = monthCache.get(mk);
-      if (cached && cached.fileId && cached.meta) {
-        checks.push(fetchMeta(cached.fileId)
-          .then((meta) => ({meta, known: cached.meta})));
-      }
-    }
-    for (const {meta, known} of await Promise.all(checks)) {
-      if (metaChanged(meta, known)) {
-        showConflict(meta);
-        setStatus("⚠ Drive file changed elsewhere — not saved yet");
-        return false;
-      }
-    }
-  }
+/* Check for genuine external changes. A meta bump whose content is
+   exactly what we loaded/last saved is our own save (or a no-op Drive
+   version bump): adopt the new baseline and proceed. A real external
+   index change is merged when local edits are reorder/type or tx
+   edits in months the remote did not touch. Only overlapping edits
+   show the conflict banner. Returns false on real conflict. */
+async function checkSaveConflicts(monthsToSave) {
   for (const mk of monthsToSave) {
     const cached = monthCache.get(mk);
-    if (!cached) continue;
-    const content = {schemaVersion: 2, month: mk, transactions: cached.transactions,
-      ...(cached.needsRefill ? {needsRefill: true} : {})};
-    if (cached.fileId) {
-      cached.meta = await updateDriveFile(cached.fileId, content);
-    } else if (cached.transactions.length) {
-      const created = await createDriveFile(monthFileName(mk), content);
-      cached.fileId = created.id;
-      cached.meta = created;
+    if (!cached || !cached.fileId || !cached.meta) continue;
+    const meta = await fetchMeta(cached.fileId);
+    if (!metaChanged(meta, cached.meta)) continue;
+    const raw = await downloadJsonFile(cached.fileId);
+    const remoteJson = JSON.stringify((raw && raw.transactions) || []);
+    if (remoteJson === (cached.syncedJson ?? JSON.stringify(cached.transactions))) {
+      cached.meta = meta; continue;
     }
-    refreshMonthAggregates(mk);
-    dirtyMonths.delete(mk);
+    showConflict(meta);
+    setStatus("\u26a0 Drive file changed elsewhere \u2014 not saved yet");
+    return false;
   }
-  recomputeBalances(state);
-  driveMeta = await updateDriveFile(driveFileId, state);
-  indexDirty = false;
+  if (indexDirty || monthsToSave.length) {
+    const meta = await fetchMeta(driveFileId);
+    if (metaChanged(meta, driveMeta)) {
+      const remote = normalizeIndex(await downloadJsonFile(driveFileId));
+      const remoteJson = JSON.stringify(remote);
+      if (remoteJson === lastSyncedIndexJson) {
+        driveMeta = meta; // our own save / no-op bump
+      } else {
+        const base = lastSyncedIndexJson
+          ? JSON.parse(lastSyncedIndexJson) : null;
+        if (!canMergeIndex(base, state, remote, monthsToSave)) {
+          showConflict(meta);
+          setStatus("\u26a0 Drive file changed elsewhere \u2014 not saved yet");
+          return false;
+        }
+        // Merge: adopt remote, reapply local order/type, keep local
+        // dirty-month transactions (aggregates refreshed by caller).
+        const localCategories = state.categories;
+        const localNextId = state.nextTransactionId;
+        state = applyLocalOrderType(remote, state);
+        state.categories = mergeCategories(state.categories, localCategories);
+        state.nextTransactionId = Math.max(state.nextTransactionId || 1,
+          localNextId || 1);
+        driveMeta = meta;
+        lastSyncedIndexJson = remoteJson;
+        renderAll();
+      }
+    }
+  }
+  return true;
+}
+
+async function doSaveToDrive(force = false) {
+  if (!driveFileId) throw new Error("No Drive file yet \u2014 sign in first.");
+  if (!force && !indexDirty && !dirtyMonths.size) return true;
+  setStatus("Saving\u2026");
+  // Serialized by saveChain; loop so changes made during a save are
+  // coalesced into a follow-up pass saving the latest state.
+  for (let pass = 0; pass < 10; pass++) {
+    const genAtStart = changeGen;
+    const monthsToSave = [...dirtyMonths];
+    if (!force && !(await checkSaveConflicts(monthsToSave))) return false;
+    for (const mk of monthsToSave) {
+      const cached = monthCache.get(mk);
+      if (!cached) continue;
+      refreshMonthAggregates(mk);
+      const txSnap = JSON.stringify(cached.transactions);
+      const content = {schemaVersion: 2, month: mk,
+        transactions: cached.transactions,
+        ...(cached.needsRefill ? {needsRefill: true} : {})};
+      if (cached.fileId) {
+        cached.meta = await updateDriveFile(cached.fileId, content);
+      } else if (cached.transactions.length) {
+        const created = await createDriveFile(monthFileName(mk), content);
+        cached.fileId = created.id;
+        cached.meta = created;
+      }
+      cached.syncedJson = txSnap;
+      refreshMonthAggregates(mk);
+    }
+    recomputeBalances(state);
+    const snap = JSON.stringify(state);
+    driveMeta = await updateDriveFile(driveFileId, state);
+    lastSyncedIndexJson = snap;
+    if (changeGen === genAtStart) {
+      for (const mk of monthsToSave) dirtyMonths.delete(mk);
+      indexDirty = false;
+      break;
+    }
+  }
   hideConflict();
   setStatus("Saved to Drive " + new Date().toLocaleTimeString());
   return true;
@@ -881,6 +991,7 @@ function hideConflict() { $("#conflict-banner").hidden = true; }
    files changed; the index (accounts/settings/aggregates) is saved too.
    Debounced for Drive; dirty flags accumulate across rapid edits. */
 function persist(months = []) {
+  changeGen++;
   for (const mk of months) {
     dirtyMonths.add(mk);
     refreshMonthAggregates(mk);
@@ -939,12 +1050,15 @@ async function loadFromDrive() {
           fileId: state.months[mk].fileId, meta});
       }
       recomputeBalances(state);
-      driveMeta = await updateDriveFile(driveFileId, state);
+      { const snap = JSON.stringify(state);
+    driveMeta = await updateDriveFile(driveFileId, state);
+    lastSyncedIndexJson = snap; }
       setStatus("Migration done: " + Object.keys(monthsTx).length +
         " month file(s)");
     }
   }
   localStorage.setItem(LS_FILE_ID, driveFileId);
+  lastSyncedIndexJson = JSON.stringify(state);
   hideConflict();
   // Startup loads only the index + current month.
   txMonth = monthKeyOf(todayISO());
@@ -3682,7 +3796,8 @@ $("#conflict-overwrite").onclick = () => {
   clearTimeout(pendingSave);
   saveToDrive(true).catch((err) => setStatus("Save failed: " + err.message));
 };
-$("#conflict-dismiss").onclick = hideConflict;
+$("#conflict-dismiss").onclick = () => { hideConflict();
+  setStatus("Unsaved changes \u2014 will retry saving on your next change"); };
 
 
 /* ---------------- custom month picker ----------------
