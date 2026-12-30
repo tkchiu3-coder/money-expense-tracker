@@ -579,6 +579,7 @@ function startRedirectAuth() {
   // trailing slash, never .../index.html (Google exact-matches this).
   let path = location.pathname.replace(/index\.html$/, "");
   if (!path.endsWith("/")) path += "/";
+  if (window.MetBioLock) MetBioLock.markOAuthPending();
   const params = new URLSearchParams({
     client_id: CONFIG.GOOGLE_CLIENT_ID,
     redirect_uri: location.origin + path,
@@ -3698,6 +3699,9 @@ for (const id of MONTH_FIELD_IDS) {
 /* ---------------- init ---------------- */
 
 (async function init() {
+  // Biometric lock first: no data renders and no Google redirect
+  // happens until Face ID / Touch ID unlock (bio-lock.js).
+  if (window.MetBioLock) await MetBioLock.gate();
   $("#data-file-name").textContent = CONFIG.DATA_FILE_NAME || "";
   if (DEMO) { startDemo(); return; }
   $("#signin-screen").hidden = false;

@@ -525,3 +525,27 @@ input:focus, select:focus, textarea:focus {
   outline: none; box-shadow: 0 0 0 3px rgba(37, 99, 235, .25);
 }
 .toolbar label button.month-field, button.month-field { border-radius: 8px; }
+
+/* ---------- Biometric lock overlay (bio-lock.js) ---------- */
+html.bio-locked header, html.bio-locked main,
+html.bio-locked #signin-screen, html.bio-locked .banner {
+  visibility: hidden;
+}
+#bio-lock {
+  position: fixed; inset: 0; z-index: 100;
+  display: flex; align-items: center; justify-content: center;
+  padding: 1rem; background: var(--bg);
+}
+#bio-lock[hidden] { display: none; }
+.bio-lock-card {
+  background: var(--card); color: var(--text);
+  border: 1px solid var(--border); border-radius: 16px;
+  padding: 2rem 1.5rem; max-width: 380px; width: 100%;
+  text-align: center; display: flex; flex-direction: column;
+  align-items: center; gap: .75rem;
+}
+.bio-lock-icon { border-radius: 18px; }
+.bio-lock-card h2 { margin: 0; font-size: 1.25rem; }
+.bio-lock-card p { margin: 0; color: var(--muted); }
+.bio-lock-card button { width: 100%; min-height: var(--control-h, 48px); }
+.bio-lock-card .hint { font-size: .85rem; }

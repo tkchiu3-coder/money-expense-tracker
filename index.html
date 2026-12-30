@@ -243,6 +243,20 @@
       refills the transactions into the new files when you tell it
       "refill".</p>
     <p class="hint" id="storage-info"></p>
+    <h2>Security</h2>
+    <div class="toolbar">
+      <label class="switch-label">
+        <span class="switch"><input id="bio-lock-toggle" type="checkbox">
+        <span class="slider" aria-hidden="true"></span></span>
+        <span>Biometric lock (Face ID / Touch ID)</span>
+      </label>
+    </div>
+    <p class="hint" id="bio-lock-status"></p>
+    <p class="hint">A local lock on this device only: it asks for
+      Face ID / Touch ID every time the app opens. It does not change
+      your Google sign-in, and biometric data never leaves the
+      device. Safari and the home-screen app have separate storage,
+      so enable it in the one you use.</p>
     <h2>Interface</h2>
     <div class="toolbar">
       <button id="ui-switch-settings-btn" type="button">Old version</button>
@@ -252,6 +266,20 @@
       on this device.</p>
   </section>
 </main>
+
+<div id="bio-lock" role="dialog" aria-modal="true"
+     aria-labelledby="bio-lock-title" hidden>
+  <div class="bio-lock-card">
+    <img class="bio-lock-icon" src="icon-192.png" alt="" width="72" height="72">
+    <h2 id="bio-lock-title">Money Expense Tracker is locked</h2>
+    <p>Unlock with Face ID / Touch ID to continue.</p>
+    <button id="bio-unlock-btn" type="button" class="primary">Unlock</button>
+    <button id="bio-fallback-btn" type="button">Sign in with Google instead</button>
+    <p class="hint">Signing in with Google turns the biometric lock
+      off on this device; you can turn it back on in Settings.</p>
+    <p id="bio-lock-error" class="error" role="alert"></p>
+  </div>
+</div>
 
 <dialog id="form-dialog">
   <form id="form" method="dialog">
@@ -268,6 +296,9 @@
 <script>
 /* Carry the force-reload cache-bust param onto the JS assets too. */
 document.write('<script src="config.js' + window.__metAssetQuery + '"><\/script>');
+/* Biometric lock (shared by both UIs): must load before the app so
+   init() can await MetBioLock.gate() before rendering/redirecting. */
+document.write('<script src="bio-lock.js' + window.__metAssetQuery + '"><\/script>');
 document.write('<script src="' +
   (window.__metUi === "new" ? "app-v2.js" : "app.js") +
   window.__metAssetQuery + '"><\/script>');

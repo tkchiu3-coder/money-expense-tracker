@@ -52,6 +52,8 @@ negative when money is owed (derived: opening balance + sum of
   `?ui=old` / `?ui=new` also work. The choice persists in
   `localStorage` (`met-ui`) so it survives the OAuth redirect; both
   UIs read/write the identical Drive index + monthly files.
+- `bio-lock.js` — optional biometric lock (Face ID / Touch ID /
+  Windows Hello via WebAuthn), shared by both UIs; see below
 - `config.js` — set `GOOGLE_CLIENT_ID` here (empty = local demo mode)
 - `manifest.webmanifest`, `apple-touch-icon.png`, `icon-192.png`,
   `icon-512.png`, `icon-maskable-512.png`, `favicon.svg`,
@@ -96,6 +98,28 @@ negative when money is owed (derived: opening balance + sum of
 3. The app will be at
    `https://tkchiu3-coder.github.io/money-expense-tracker/`
    (origin `https://tkchiu3-coder.github.io`, matching step 4 above).
+
+## Biometric lock (optional, per device)
+
+Settings → Security → **Biometric lock** registers a platform
+passkey (Face ID / Touch ID / Windows Hello) for this origin via
+WebAuthn. Once on, every app open requires biometric unlock before
+any data renders or the Google redirect runs; resuming after the app
+was hidden for more than ~15 seconds re-locks. Returning from the
+Google sign-in redirect does not ask twice. Turning it off in
+Settings requires biometric confirmation first. If biometrics fail,
+**Sign in with Google instead** on the lock screen clears the
+session, turns the lock off on that device, and does a full Google
+sign-in (re-enable in Settings afterwards).
+
+Honest limits: this is a **client-side gate only** — there is no
+server verifying the WebAuthn assertion, so it stops casual access
+on an unlocked device; it is not account security and does not
+replace Google sign-in. Biometric data never leaves the device; the
+app stores only the credential id and an enabled flag in
+`localStorage`. Storage is per device **and per browser surface**
+(Safari vs the home-screen app vs desktop browser), so enable it in
+each surface you use.
 
 ## How data sync works
 
