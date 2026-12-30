@@ -254,24 +254,26 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 .xe-row .hint { flex: 1 1 180px; }
 button:disabled { opacity: .45; cursor: default; }
 
-/* Transactions header: compact paired rows.
-   Row 2: category select + Add button. Row 3: account filter + search.
-   At 390px the content column is 358px (1rem page padding each side);
-   flex:1 + min-width:0 lets both controls share it without overlap.
-   On PC the account-filter (260px) + gap (8px) + search (340px) row
-   ends at 608px, so cap the category row at the same 608px and push
-   Add to its right edge with margin-left:auto — the button's right
-   edge then aligns with the search bar's right edge below. On mobile
-   the row is narrower than 608px, so this changes nothing. */
+/* Transactions header: compact paired rows, both spanning the full
+   content width so their right edges align at every width.
+   Row 2: category select (left, capped) + Add button pushed to the
+   far right with margin-left:auto.
+   Row 3: account filter (left, capped) + search flex:1 extending
+   to the far right end (no width cap).
+   At 390px the content column is 358px (1rem page padding each
+   side); flex + min-width:0 shares it without overlap, button at
+   the right edge. On PC (content up to 928px) the search bar now
+   stretches to the end instead of stopping at 608px, and the Add
+   button's right edge aligns with the search bar's right edge. */
 .toolbar.tx-row { flex-wrap: nowrap; margin: .5rem 0; }
 #tab-transactions .tx-row:first-child { margin-top: .75rem; }
-#category-bar { flex-wrap: wrap; max-width: 608px; }
+#category-bar { flex-wrap: wrap; }
 #category-filter { flex: 1 1 0; min-width: 0; max-width: 340px; }
 #add-tx-btn { flex: none; white-space: nowrap; padding: .5rem .7rem;
   margin-left: auto; }
 #category-summary { flex: 1 1 100%; }
 #category-summary:empty { display: none; }
-#tx-search { flex: 1 1 0; min-width: 0; max-width: 340px; }
+#tx-search { flex: 1 1 0; min-width: 0; }
 #tx-filter-account { flex: 1 1 0; min-width: 0; max-width: 260px; }
 
 /* Accounts header: Month row, then Archived (Z) toggle with
