@@ -22,8 +22,9 @@ file per month to minimize data loading (schemaVersion 2, "monthly"):
   without any repair step.
 
 Startup downloads only the index + the current month. The Transactions
-tab has a month picker and loads that month on demand (cached in
-memory); Reports loads the selected month on demand. Adding, editing
+tab has a month picker (custom themed picker in the new UI;
+"This month" resets to the current month — a month field is never
+blank) and loads that month on demand (cached in memory); Reports loads the selected month on demand. Adding, editing
 (including moving a transaction across months) or deleting saves only
 the affected month file(s) plus the index with refreshed aggregates.
 CSV import loads/saves only the months the CSV touches. Export JSON

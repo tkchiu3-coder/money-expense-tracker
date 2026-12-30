@@ -33,7 +33,7 @@ let sharedMonth = null;    // selected month kept across Transactions/Accounts/R
 function setSharedMonth(mk) {
   if (!mk) return;
   sharedMonth = mk; txMonth = mk; accountMonth = mk;
-  for (const id of ["#tx-month", "#account-month", "#report-month"]) {
+  for (const id of ["#tx-month", "#account-month", "#report-month", "#register-month"]) {
     const el = document.querySelector(id);
     if (el && el.value !== mk) el.value = mk;
   }
@@ -2192,10 +2192,18 @@ function openForm(title, fields, onSubmit, onOpen) {
     if (f.type === "textarea") {
       return `<label${attrs}>${esc(f.label)}<textarea name="${f.name}" rows="2">${esc(f.value || "")}</textarea></label>`;
     }
-    return `<label${attrs}>${esc(f.label)}${f.hint ? ` <span class="hint">${esc(f.hint)}</span>` : ""}
-      <input name="${f.name}" type="${f.type || "text"}"
+    const inputHtml = `<input name="${f.name}" type="${f.type || "text"}"
         value="${esc(f.value ?? "")}" ${f.step ? `step="${f.step}"` : ""}
-        ${f.list ? `list="${f.list}"` : ""} ${f.required ? "required" : ""}></label>`;
+        ${f.list ? `list="${f.list}"` : ""} ${f.required ? "required" : ""}>`;
+    if (f.type === "date") {
+      // Native date pickers offer Reset/Clear, which blanks the field;
+      // a required date must never be blank, so offer Today instead
+      // and refill today if it is cleared (wired below).
+      return `<label${attrs}>${esc(f.label)}${f.hint ? ` <span class="hint">${esc(f.hint)}</span>` : ""}
+      <span class="date-input-row">${inputHtml}<button type="button" class="small today-btn" data-today-btn title="Set to today">Today</button></span></label>`;
+    }
+    return `<label${attrs}>${esc(f.label)}${f.hint ? ` <span class="hint">${esc(f.hint)}</span>` : ""}
+      ${inputHtml}</label>`;
   };
   // Consecutive fields sharing rowGroup render on one row.
   let fieldsHtml = "";
@@ -2213,6 +2221,27 @@ function openForm(title, fields, onSubmit, onOpen) {
     `<datalist id="category-list">${knownCategories().map((c) => `<option value="${esc(c)}">`).join("")}</datalist>`;
   const dialog = $("#form-dialog");
   const form = $("#form");
+  // Date fields: cleared/reset -> today (never blank); Today button.
+  form.querySelectorAll('input[type="date"]').forEach((inp) => {
+    const refillToday = () => {
+      if (!inp.value) {
+        inp.value = todayISO();
+        inp.dispatchEvent(new Event("change", {bubbles: true}));
+      }
+    };
+    inp.addEventListener("change", refillToday);
+    inp.addEventListener("blur", refillToday);
+  });
+  form.querySelectorAll("[data-today-btn]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.preventDefault(); e.stopPropagation();
+      const inp = btn.parentElement.querySelector('input[type="date"]');
+      if (inp) {
+        inp.value = todayISO();
+        inp.dispatchEvent(new Event("change", {bubbles: true}));
+      }
+    };
+  });
   form.onsubmit = async (e) => {
     e.preventDefault();
     const data = Object.fromEntries(new FormData(form).entries());
@@ -3498,17 +3527,17 @@ $("#account-month-next").onclick = () => shiftAccountMonth(1);
 $("#account-month-prev-year").onclick = () => shiftAccountMonth(-12);
 $("#account-month-next-year").onclick = () => shiftAccountMonth(12);
 $("#account-month").onchange = (e) => {
-  if (!isMonthKey(e.target.value)) return;
+  if (!isMonthKey(e.target.value)) e.target.value = monthKeyOf(todayISO()); // reset/empty = this month
   setSharedMonth(e.target.value);
   renderAccounts();
 };
 $("#tx-month").onchange = (e) => {
-  if (!isMonthKey(e.target.value)) return;
+  if (!isMonthKey(e.target.value)) e.target.value = monthKeyOf(todayISO()); // reset/empty = this month
   setSharedMonth(e.target.value);
   renderTransactions(); // loads that month on demand
 };
 $("#report-month").onchange = (e) => {
-  if (!isMonthKey(e.target.value)) return;
+  if (!isMonthKey(e.target.value)) e.target.value = monthKeyOf(todayISO()); // reset/empty = this month
   setSharedMonth(e.target.value);
   renderReports();
 };
@@ -3527,17 +3556,17 @@ $("#register-month-next").onclick = () => shiftRegisterMonth(1);
 $("#register-month-prev-year").onclick = () => shiftRegisterMonth(-12);
 $("#register-month-next-year").onclick = () => shiftRegisterMonth(12);
 $("#register-month").onchange = (e) => {
-  if (!isMonthKey(e.target.value)) return;
+  if (!isMonthKey(e.target.value)) e.target.value = monthKeyOf(todayISO()); // reset/empty = this month
   setSharedMonth(e.target.value);
   renderRegister();
 };
 $("#cf-account").onchange = (e) => { cfAccountId = e.target.value; renderCashFlow(); };
 $("#cf-from").onchange = (e) => {
-  if (!isMonthKey(e.target.value)) return;
+  if (!isMonthKey(e.target.value)) e.target.value = monthKeyOf(todayISO()); // reset/empty = this month
   cfFrom = e.target.value; cfRangeTouched = true; renderCashFlow();
 };
 $("#cf-to").onchange = (e) => {
-  if (!isMonthKey(e.target.value)) return;
+  if (!isMonthKey(e.target.value)) e.target.value = monthKeyOf(todayISO()); // reset/empty = this month
   cfTo = e.target.value; cfRangeTouched = true; renderCashFlow();
 };
 document.querySelectorAll("[data-cf-preset]").forEach((btn) => {
@@ -3616,6 +3645,140 @@ $("#conflict-overwrite").onclick = () => {
   saveToDrive(true).catch((err) => setStatus("Save failed: " + err.message));
 };
 $("#conflict-dismiss").onclick = hideConflict;
+
+
+/* ---------------- custom month picker ----------------
+   The native month picker (iOS especially) offers Reset, which
+   blanks the field, and its label/behaviour cannot be changed.
+   Month inputs are therefore readonly and open this themed picker
+   instead: year stepper + 12-month grid, "This month" resets to
+   the current month, Cancel/Done. Committing sets the input value
+   and fires change, so shared-month sync, shift buttons and the
+   Cash Flow range handlers all run exactly as before. A month
+   input can never be blank: an empty/invalid value falls back to
+   the current month in every change handler. */
+/* month-picker:start (pure helpers, unit-tested under node) */
+const currentMonthKey = () => todayISO().slice(0, 7);
+const resolveMonthValue = (v) =>
+  isMonthKey(v) ? v : currentMonthKey();
+const resolveDateValue = (v) =>
+  /^\d{4}-\d{2}-\d{2}$/.test(String(v || "")) ? v : todayISO();
+const monthKeyParts = (mk) => {
+  const [y, m] = resolveMonthValue(mk).split("-").map(Number);
+  return {year: y, month: m};
+};
+const makeMonthKey = (year, month) =>
+  year + "-" + String(month).padStart(2, "0");
+/* month-picker:end */
+
+let monthPickerTarget = null;   // input being edited
+let monthPickerPending = null;  // "YYYY-MM" highlighted in the grid
+let monthPickerYear = null;     // year shown in the grid
+
+function ensureMonthPickerDialog() {
+  let dlg = $("#month-picker-dialog");
+  if (dlg) return dlg;
+  dlg = document.createElement("dialog");
+  dlg.id = "month-picker-dialog";
+  dlg.className = "month-picker";
+  dlg.setAttribute("aria-label", "Choose month");
+  dlg.innerHTML =
+    '<div class="month-picker-head">' +
+      '<button type="button" class="month-picker-year-btn" data-mp-year="-1" aria-label="Previous year">‹</button>' +
+      '<span class="month-picker-year" aria-live="polite"></span>' +
+      '<button type="button" class="month-picker-year-btn" data-mp-year="1" aria-label="Next year">›</button>' +
+    '</div>' +
+    '<div class="month-picker-grid" role="group" aria-label="Months"></div>' +
+    '<div class="dialog-actions month-picker-actions">' +
+      '<button type="button" class="month-picker-this">This month</button>' +
+      '<span class="month-picker-spacer"></span>' +
+      '<button type="button" class="month-picker-cancel">Cancel</button>' +
+      '<button type="button" class="primary month-picker-done">Done</button>' +
+    '</div>';
+  document.body.appendChild(dlg);
+  dlg.querySelectorAll("[data-mp-year]").forEach((btn) => {
+    btn.onclick = () => {
+      monthPickerYear += Number(btn.dataset.mpYear);
+      renderMonthPickerGrid();
+    };
+  });
+  dlg.querySelector(".month-picker-this").onclick = () =>
+    commitMonthPicker(currentMonthKey());
+  dlg.querySelector(".month-picker-cancel").onclick = () => dlg.close();
+  dlg.querySelector(".month-picker-done").onclick = () =>
+    commitMonthPicker(monthPickerPending);
+  dlg.addEventListener("close", () => {
+    if (monthPickerTarget) monthPickerTarget.focus({preventScroll: true});
+    monthPickerTarget = null;
+  });
+  return dlg;
+}
+
+function renderMonthPickerGrid() {
+  const dlg = ensureMonthPickerDialog();
+  dlg.querySelector(".month-picker-year").textContent = monthPickerYear;
+  const grid = dlg.querySelector(".month-picker-grid");
+  const thisMk = currentMonthKey();
+  grid.innerHTML = MONTH_NAMES.map((name, i) => {
+    const mk = makeMonthKey(monthPickerYear, i + 1);
+    const cls = ["month-picker-month",
+      mk === monthPickerPending ? "selected" : "",
+      mk === thisMk ? "is-current" : ""].filter(Boolean).join(" ");
+    return `<button type="button" class="${cls}" data-mp-month="${mk}"` +
+      ` aria-pressed="${mk === monthPickerPending}">${name}</button>`;
+  }).join("");
+  grid.querySelectorAll("[data-mp-month]").forEach((btn) => {
+    btn.onclick = () => {
+      monthPickerPending = btn.dataset.mpMonth;
+      renderMonthPickerGrid();
+      const sel = grid.querySelector(".month-picker-month.selected");
+      if (sel) sel.focus({preventScroll: true});
+    };
+    btn.ondblclick = () => commitMonthPicker(btn.dataset.mpMonth);
+  });
+}
+
+function commitMonthPicker(mk) {
+  const target = monthPickerTarget;
+  const dlg = ensureMonthPickerDialog();
+  if (target && isMonthKey(mk)) {
+    target.value = mk;
+    target.dispatchEvent(new Event("change", {bubbles: true}));
+  }
+  dlg.close();
+}
+
+function openMonthPicker(input) {
+  monthPickerTarget = input;
+  monthPickerPending = resolveMonthValue(input.value);
+  monthPickerYear = monthKeyParts(monthPickerPending).year;
+  const dlg = ensureMonthPickerDialog();
+  renderMonthPickerGrid();
+  dlg.showModal();
+  const sel = dlg.querySelector(".month-picker-month.selected");
+  if (sel) sel.focus({preventScroll: true});
+}
+
+/* Wire every month input (shared month + Cash Flow From/To) to the
+   custom picker. Readonly stops the native picker (and its Reset)
+   from opening; value stays "YYYY-MM" for all existing code. */
+for (const id of ["#tx-month", "#account-month", "#register-month",
+                  "#report-month", "#cf-from", "#cf-to"]) {
+  const input = $(id);
+  if (!input) continue;
+  input.readOnly = true;
+  input.classList.add("month-picker-input");
+  input.setAttribute("aria-haspopup", "dialog");
+  input.title = "Choose month";
+  if (!isMonthKey(input.value)) input.value = currentMonthKey();
+  input.addEventListener("click", () => openMonthPicker(input));
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      openMonthPicker(input);
+    }
+  });
+}
 
 /* ---------------- init ---------------- */
 

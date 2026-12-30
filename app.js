@@ -33,7 +33,7 @@ let sharedMonth = null;    // selected month kept across Transactions/Accounts/R
 function setSharedMonth(mk) {
   if (!mk) return;
   sharedMonth = mk; txMonth = mk; accountMonth = mk;
-  for (const id of ["#tx-month", "#account-month", "#report-month"]) {
+  for (const id of ["#tx-month", "#account-month", "#report-month", "#register-month"]) {
     const el = document.querySelector(id);
     if (el && el.value !== mk) el.value = mk;
   }
@@ -1737,10 +1737,18 @@ function openForm(title, fields, onSubmit, onOpen) {
     if (f.type === "textarea") {
       return `<label${attrs}>${esc(f.label)}<textarea name="${f.name}" rows="2">${esc(f.value || "")}</textarea></label>`;
     }
-    return `<label${attrs}>${esc(f.label)}${f.hint ? ` <span class="hint">${esc(f.hint)}</span>` : ""}
-      <input name="${f.name}" type="${f.type || "text"}"
+    const inputHtml = `<input name="${f.name}" type="${f.type || "text"}"
         value="${esc(f.value ?? "")}" ${f.step ? `step="${f.step}"` : ""}
-        ${f.list ? `list="${f.list}"` : ""} ${f.required ? "required" : ""}></label>`;
+        ${f.list ? `list="${f.list}"` : ""} ${f.required ? "required" : ""}>`;
+    if (f.type === "date") {
+      // Native date pickers offer Reset/Clear, which blanks the field;
+      // a required date must never be blank, so offer Today instead
+      // and refill today if it is cleared (wired below).
+      return `<label${attrs}>${esc(f.label)}${f.hint ? ` <span class="hint">${esc(f.hint)}</span>` : ""}
+      <span class="date-input-row">${inputHtml}<button type="button" class="small today-btn" data-today-btn title="Set to today">Today</button></span></label>`;
+    }
+    return `<label${attrs}>${esc(f.label)}${f.hint ? ` <span class="hint">${esc(f.hint)}</span>` : ""}
+      ${inputHtml}</label>`;
   };
   // Consecutive fields sharing rowGroup render on one row.
   let fieldsHtml = "";
@@ -1758,6 +1766,27 @@ function openForm(title, fields, onSubmit, onOpen) {
     `<datalist id="category-list">${knownCategories().map((c) => `<option value="${esc(c)}">`).join("")}</datalist>`;
   const dialog = $("#form-dialog");
   const form = $("#form");
+  // Date fields: cleared/reset -> today (never blank); Today button.
+  form.querySelectorAll('input[type="date"]').forEach((inp) => {
+    const refillToday = () => {
+      if (!inp.value) {
+        inp.value = todayISO();
+        inp.dispatchEvent(new Event("change", {bubbles: true}));
+      }
+    };
+    inp.addEventListener("change", refillToday);
+    inp.addEventListener("blur", refillToday);
+  });
+  form.querySelectorAll("[data-today-btn]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.preventDefault(); e.stopPropagation();
+      const inp = btn.parentElement.querySelector('input[type="date"]');
+      if (inp) {
+        inp.value = todayISO();
+        inp.dispatchEvent(new Event("change", {bubbles: true}));
+      }
+    };
+  });
   form.onsubmit = async (e) => {
     e.preventDefault();
     const data = Object.fromEntries(new FormData(form).entries());
@@ -2893,17 +2922,17 @@ $("#account-month-next").onclick = () => shiftAccountMonth(1);
 $("#account-month-prev-year").onclick = () => shiftAccountMonth(-12);
 $("#account-month-next-year").onclick = () => shiftAccountMonth(12);
 $("#account-month").onchange = (e) => {
-  if (!isMonthKey(e.target.value)) return;
+  if (!isMonthKey(e.target.value)) e.target.value = monthKeyOf(todayISO()); // reset/empty = this month
   setSharedMonth(e.target.value);
   renderAccounts();
 };
 $("#tx-month").onchange = (e) => {
-  if (!isMonthKey(e.target.value)) return;
+  if (!isMonthKey(e.target.value)) e.target.value = monthKeyOf(todayISO()); // reset/empty = this month
   setSharedMonth(e.target.value);
   renderTransactions(); // loads that month on demand
 };
 $("#report-month").onchange = (e) => {
-  if (!isMonthKey(e.target.value)) return;
+  if (!isMonthKey(e.target.value)) e.target.value = monthKeyOf(todayISO()); // reset/empty = this month
   setSharedMonth(e.target.value);
   renderReports();
 };
@@ -2922,17 +2951,17 @@ $("#register-month-next").onclick = () => shiftRegisterMonth(1);
 $("#register-month-prev-year").onclick = () => shiftRegisterMonth(-12);
 $("#register-month-next-year").onclick = () => shiftRegisterMonth(12);
 $("#register-month").onchange = (e) => {
-  if (!isMonthKey(e.target.value)) return;
+  if (!isMonthKey(e.target.value)) e.target.value = monthKeyOf(todayISO()); // reset/empty = this month
   setSharedMonth(e.target.value);
   renderRegister();
 };
 $("#cf-account").onchange = (e) => { cfAccountId = e.target.value; renderCashFlow(); };
 $("#cf-from").onchange = (e) => {
-  if (!isMonthKey(e.target.value)) return;
+  if (!isMonthKey(e.target.value)) e.target.value = monthKeyOf(todayISO()); // reset/empty = this month
   cfFrom = e.target.value; cfRangeTouched = true; renderCashFlow();
 };
 $("#cf-to").onchange = (e) => {
-  if (!isMonthKey(e.target.value)) return;
+  if (!isMonthKey(e.target.value)) e.target.value = monthKeyOf(todayISO()); // reset/empty = this month
   cfTo = e.target.value; cfRangeTouched = true; renderCashFlow();
 };
 document.querySelectorAll("[data-cf-preset]").forEach((btn) => {
