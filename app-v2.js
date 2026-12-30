@@ -1165,8 +1165,16 @@ function v2IconChip(label, kindOrType) {
   const text = String(label ?? "");
   const lower = text.toLowerCase();
   let glyph = null;
-  for (const [re, g] of V2_GLYPH_RULES) {
-    if (re.test(lower)) { glyph = g; break; }
+  /* Account type is authoritative: a bank account named "Credit Union"
+     is still a bank (🏦), a credit account named "Citibank.M" is
+     still a card (💳). Name keywords only apply to categories. */
+  if (kindOrType === "cash" || kindOrType === "bank" ||
+      kindOrType === "credit")
+    glyph = V2_KIND_GLYPHS[kindOrType];
+  if (!glyph) {
+    for (const [re, g] of V2_GLYPH_RULES) {
+      if (re.test(lower)) { glyph = g; break; }
+    }
   }
   if (!glyph) glyph = V2_KIND_GLYPHS[kindOrType] || null;
   if (!glyph) {
