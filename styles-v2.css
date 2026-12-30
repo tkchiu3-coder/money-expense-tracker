@@ -943,3 +943,122 @@ body:has(#app[hidden]) .v2-more-backdrop { display: none; }
 }
 .v2-acct-group.drop-end { box-shadow: inset 0 -4px 0 var(--accent); }
 [data-account-row].drop-before { box-shadow: 0 -3px 0 var(--accent); }
+
+/* ==================================================================
+   Theme alignment pass (2026-12-30): one token set across every
+   view — pill buttons, tinted secondary, filled inputs, unified
+   card radius/shadow, section headers, banners, empty states.
+   Overrides earlier rules by cascade order; layout invariants
+   (Begin/End widths, Add right-alignment, swipe opaque) untouched.
+   ================================================================== */
+:root {
+  --radius: 20px; --radius-sm: 14px;
+  --gradient: linear-gradient(135deg, #4338ca 0%, #4f46e5 55%, #7c3aed 100%);
+  --danger-bg: #ffe4e6; --danger-fg: #9f1239;
+}
+:root[data-theme="dark"] { --danger-bg: #3d1524; --danger-fg: #fda4af; }
+::selection { background: var(--chip-default-bg); color: var(--chip-default-fg); }
+
+/* Buttons: primary = indigo gradient pill, secondary = indigo
+   tint, danger = rose tint. Nav/chips/tabs keep their own rules. */
+button, .file-btn {
+  border: 1px solid transparent; border-radius: 999px;
+  background: var(--chip-default-bg); color: var(--chip-default-fg);
+  padding: .58rem 1rem; box-shadow: none;
+}
+button:hover, .file-btn:hover { box-shadow: var(--shadow-sm); filter: brightness(1.03); }
+button.primary { background: var(--gradient); color: #fff; }
+button.danger { background: var(--danger-bg); color: var(--danger-fg); }
+button.small { padding: .32rem .7rem; }
+#ui-switch-btn, #ui-switch-settings-btn {
+  background: var(--chip-default-bg); color: var(--chip-default-fg);
+}
+/* Month shift buttons: small tinted circles. */
+.toolbar label button {
+  width: 36px; height: 36px; padding: 0; flex: none;
+  border-radius: 50%; font-size: 1rem; line-height: 1;
+}
+/* Sign-in: primary + tinted secondary stack cleanly. */
+#signin-screen button { min-height: 44px; padding-inline: 1.2rem; }
+#signin-screen .primary { box-shadow: 0 8px 22px rgba(79, 70, 229, .35); }
+
+/* Inputs/selects/search: filled surface, indigo focus ring,
+   custom chevron on selects (no default browser look). */
+input, select, textarea {
+  border: 1px solid transparent; border-radius: var(--radius-sm);
+  background: var(--surface-2); padding: .62rem .8rem;
+}
+input:focus, select:focus, textarea:focus {
+  background: var(--card); border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--ring);
+}
+select {
+  appearance: none; -webkit-appearance: none; padding-right: 2rem;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234f46e5' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right .65rem center;
+  background-size: 14px;
+}
+:root[data-theme="dark"] select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23a5b4fc' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+}
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent-bg); }
+input[type="search"] { border-radius: 999px; padding-inline: 1rem; }
+
+/* Cards / rows / tables: one radius + shadow scale. */
+.card, .v2-card, .v2-donut-card, table, .cf-svg { border-radius: var(--radius); }
+.row { border-radius: 18px; }
+.v2-card > h2:first-child { margin-top: 0; }
+.v2-card-head > span:first-child {
+  font-size: 1.05rem; font-weight: 750; letter-spacing: -.01em;
+}
+/* Section headers (Settings etc.): indigo accent bar. */
+#tab-settings > h2 {
+  border-left: 4px solid var(--accent-bg); padding-left: .6rem;
+  border-radius: 2px;
+}
+/* Banners: tinted card + accent edge, pill actions. */
+.banner {
+  border-radius: 16px; border-left: 4px solid var(--accent-bg);
+  box-shadow: var(--shadow-sm); padding: .8rem 1rem;
+}
+.banner.warn { border-left-color: #d97706; }
+.banner button { padding: .4rem .85rem; font-size: .88rem;
+  background: var(--card); color: var(--accent-strong); }
+/* Empty / loading states: soft inset panel, not bare grey text. */
+.empty {
+  background: var(--surface-2); border: 1px dashed var(--border-strong);
+  border-radius: var(--radius); padding: 1.4rem 1rem; margin: .8rem 0;
+}
+.v2-card .empty, .v2-day-card .empty, .v2-group-card .empty {
+  border: none; margin: .4rem 0;
+}
+.v2-drop-empty { background: transparent; }
+/* Archived toggle: tinted pill row instead of plain text line. */
+.archived-toggle {
+  background: var(--surface-2); border: none; border-radius: 12px;
+  padding: .6rem .8rem; margin: .35rem 0 .55rem;
+}
+.archived-toggle:hover { background: var(--chip-default-bg);
+  color: var(--chip-default-fg); }
+/* Switch on-state + chips use the same gradient as primary. */
+.switch input:checked + .slider { background: var(--gradient); }
+.v2-chip.active { background: var(--gradient); border-color: transparent; }
+/* Dialog: rounder, title scale matches section headers. */
+dialog { border-radius: 24px; }
+#form-title { font-size: 1.2rem; font-weight: 750; letter-spacing: -.01em; }
+.dialog-actions button { min-height: 44px; }
+/* Bottom nav: SVG icons, active = tinted pill behind icon+label. */
+.v2-nav-icon { display: inline-flex; line-height: 0; }
+.v2-nav-icon svg { width: 23px; height: 23px; }
+.v2-nav-btn.active {
+  color: var(--accent); background: var(--chip-default-bg);
+}
+.v2-quick-icon svg { width: 22px; height: 22px; }
+.v2-more-item.active { background: var(--chip-default-bg);
+  color: var(--chip-default-fg); }
+/* Day headers outside cards (Register): softer hairline. */
+.day-group-header { border-bottom-color: var(--border); }
+.account-totals { border-bottom-color: var(--border); }
+/* Focus ring everywhere, same indigo. */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--ring); }

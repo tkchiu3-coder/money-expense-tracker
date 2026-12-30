@@ -1111,6 +1111,20 @@ function v2ToggleMore() {
   document.querySelectorAll(".v2-more-backdrop, .v2-more-sheet")
     .forEach((el) => { el.hidden = !open; });
 }
+/* Stroke SVG icons (currentColor) matching the header icons —
+   used by the bottom nav and Overview quick actions instead of
+   emoji/glyphs. Category icon chips keep their pastel emoji. */
+const v2SvgIcon = (inner) => `<svg viewBox="0 0 24 24" fill="none"
+  stroke="currentColor" stroke-width="1.9" stroke-linecap="round"
+  stroke-linejoin="round" aria-hidden="true" focusable="false">${inner}</svg>`;
+const V2_ICONS = {
+  home: v2SvgIcon('<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M9.5 21v-6h5v6"/>'),
+  swap: v2SvgIcon('<polyline points="17 3 21 7 17 11"/><line x1="21" y1="7" x2="9" y2="7"/><polyline points="7 21 3 17 7 13"/><line x1="3" y1="17" x2="15" y2="17"/>'),
+  bank: v2SvgIcon('<line x1="3" y1="21" x2="21" y2="21"/><path d="M4 21v-8M9.3 21v-8M14.7 21v-8M20 21v-8"/><path d="M2.5 10 12 3.5 21.5 10z"/>'),
+  dots: v2SvgIcon('<circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"/>'),
+  plus: v2SvgIcon('<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>'),
+  chart: v2SvgIcon('<polyline points="3 17 9 11 13 15 21 7"/><polyline points="15 7 21 7 21 13"/>'),
+};
 /* Injected once, from showApp, so it never appears on the sign-in
    screen. Clicks are handled by the document click delegation. */
 function v2InjectBottomNav() {
@@ -1120,16 +1134,16 @@ function v2InjectBottomNav() {
   nav.setAttribute("aria-label", "Primary");
   nav.innerHTML = `
     <button class="v2-nav-btn" type="button" data-v2-tab="overview">
-      <span aria-hidden="true">⌂</span><span>Overview</span></button>
+      <span class="v2-nav-icon">${V2_ICONS.home}</span><span>Overview</span></button>
     <button class="v2-nav-btn" type="button" data-v2-tab="transactions">
-      <span aria-hidden="true">⇄</span><span>Transactions</span></button>
+      <span class="v2-nav-icon">${V2_ICONS.swap}</span><span>Transactions</span></button>
     <button class="v2-nav-add" type="button" data-v2-add
       aria-label="Add transaction">+</button>
     <button class="v2-nav-btn" type="button" data-v2-tab="accounts">
-      <span aria-hidden="true">🏦</span><span>Accounts</span></button>
+      <span class="v2-nav-icon">${V2_ICONS.bank}</span><span>Accounts</span></button>
     <button class="v2-nav-btn" type="button" data-v2-more
       aria-label="More sections">
-      <span aria-hidden="true">•••</span><span>More</span></button>`;
+      <span class="v2-nav-icon">${V2_ICONS.dots}</span><span>More</span></button>`;
   document.body.appendChild(nav);
   const backdrop = document.createElement("div");
   backdrop.className = "v2-more-backdrop";
@@ -1350,16 +1364,16 @@ function renderOverview() {
             " · out " + fmt(expense) + " this month")}
         <div class="v2-quick">
           <button class="v2-quick-btn" type="button" data-v2-nav="add">
-            <span class="v2-quick-icon" aria-hidden="true">+</span>
+            <span class="v2-quick-icon">${V2_ICONS.plus}</span>
             Add transaction</button>
           <button class="v2-quick-btn" type="button" data-v2-nav="transactions">
-            <span class="v2-quick-icon" aria-hidden="true">⇄</span>
+            <span class="v2-quick-icon">${V2_ICONS.swap}</span>
             Transactions</button>
           <button class="v2-quick-btn" type="button" data-v2-nav="accounts">
-            <span class="v2-quick-icon" aria-hidden="true">🏦</span>
+            <span class="v2-quick-icon">${V2_ICONS.bank}</span>
             Accounts</button>
           <button class="v2-quick-btn" type="button" data-v2-nav="cashflow">
-            <span class="v2-quick-icon" aria-hidden="true">📈</span>
+            <span class="v2-quick-icon">${V2_ICONS.chart}</span>
             Cash Flow</button>
         </div>
       </div>
