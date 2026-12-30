@@ -3,14 +3,45 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" id="theme-color" content="#f6f7f9">
 <title>Money Expense Tracker</title>
-<link rel="stylesheet" href="styles.css">
+<script>
+/* Before first paint: pick day/night theme (saved choice wins, else
+   follow the system) so there is no flash of the wrong theme.
+   Also read the force-reload cache-bust param (?_r=...) so the asset
+   tags below can re-fetch styles.css/config.js/app.js fresh instead
+   of serving cached copies. */
+(function () {
+  var theme = null;
+  try { theme = localStorage.getItem("met-theme"); } catch (e) {}
+  if (theme !== "dark" && theme !== "light") {
+    theme = (window.matchMedia &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches)
+      ? "dark" : "light";
+  }
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.style.colorScheme = theme;
+  var meta = document.getElementById("theme-color");
+  if (meta) meta.content = theme === "dark" ? "#121417" : "#f6f7f9";
+  var bust = new URLSearchParams(location.search).get("_r");
+  window.__metAssetQuery = bust ? "?_r=" + encodeURIComponent(bust) : "";
+  document.write('<link rel="stylesheet" href="styles.css' +
+    window.__metAssetQuery + '">');
+})();
+</script>
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
 <header>
   <h1>Money Expense Tracker</h1>
   <div id="sync-status" class="sync-status">Loading…</div>
+  <div class="header-controls">
+    <button id="force-reload-btn" type="button" class="icon-btn"
+      title="Force reload (bypass cache)" aria-label="Force reload, bypass cache">⟳</button>
+    <button id="theme-toggle-btn" type="button" class="icon-btn"
+      title="Switch to night mode" aria-label="Switch to night mode"
+      aria-pressed="false">🌙</button>
+  </div>
 </header>
 
 <div id="demo-banner" class="banner" hidden>
@@ -197,7 +228,10 @@
   </form>
 </dialog>
 
-<script src="config.js"></script>
-<script src="app.js"></script>
+<script>
+/* Carry the force-reload cache-bust param onto the JS assets too. */
+document.write('<script src="config.js' + window.__metAssetQuery + '"><\/script>');
+document.write('<script src="app.js' + window.__metAssetQuery + '"><\/script>');
+</script>
 </body>
 </html>

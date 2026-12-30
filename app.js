@@ -2728,6 +2728,53 @@ $("#tabs").addEventListener("click", (e) => {
     catch (e) { console.error(btn.dataset.tab, e); }
   }
 });
+/* Header controls: force reload + day/night switch (all views,
+   including the sign-in screen — header is outside #app). */
+const LS_THEME = "met-theme";
+function forceReloadUrl(href, now) {
+  const url = new URL(href);
+  url.searchParams.set("_r", String(now));
+  url.hash = ""; // never carry an OAuth token fragment into a reload
+  return url.toString();
+}
+$("#force-reload-btn").onclick = () => {
+  // ?_r=timestamp makes the browser re-fetch index.html, and the
+  // inline script in index.html propagates _r onto styles.css /
+  // config.js / app.js so those bypass cache too. Other params
+  // (e.g. manual=1) are kept; the OAuth redirect_uri is built from
+  // origin + pathname only, so _r cannot break sign-in, and the
+  // saved session token survives in sessionStorage.
+  location.href = forceReloadUrl(location.href, Date.now());
+};
+function applyTheme(theme, persist) {
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.style.colorScheme = theme;
+  const meta = document.getElementById("theme-color");
+  if (meta) meta.content = theme === "dark" ? "#121417" : "#f6f7f9";
+  const btn = $("#theme-toggle-btn");
+  const dark = theme === "dark";
+  btn.textContent = dark ? "☀️" : "🌙";
+  btn.title = dark ? "Switch to day mode" : "Switch to night mode";
+  btn.setAttribute("aria-label", btn.title);
+  btn.setAttribute("aria-pressed", String(dark));
+  if (persist) {
+    try { localStorage.setItem(LS_THEME, theme); } catch (e) { /* ignore */ }
+  }
+}
+applyTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light", false);
+$("#theme-toggle-btn").onclick = () =>
+  applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
+// Follow system changes only while the user has made no explicit choice.
+if (window.matchMedia) {
+  window.matchMedia("(prefers-color-scheme: dark)")
+    .addEventListener?.("change", (e) => {
+      let saved = null;
+      try { saved = localStorage.getItem(LS_THEME); } catch (err) { /* ignore */ }
+      if (saved !== "dark" && saved !== "light") {
+        applyTheme(e.matches ? "dark" : "light", false);
+      }
+    });
+}
 $("#add-tx-btn").onclick = () => txForm(null);
 $("#add-account-btn").onclick = () => accountForm(null);
 $("#add-budget-btn").onclick = () => budgetForm(null);
