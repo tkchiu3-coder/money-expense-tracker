@@ -137,7 +137,7 @@ function txBaseCentsPure(t, accountsById, baseCurrency, rateLookup) {
 }
 
 /* Aggregates stored in the index per month, sufficient for balances,
-   overview, budgets, forecast and the last-6-months report without
+   overview, forecast and the last-6-months report without
    downloading that month's transactions. accountDeltas are in each
    account's own currency (balance movement); the *BaseCents figures are
    in base currency. accountTxCounts counts both sides of a transfer
@@ -1621,22 +1621,6 @@ function cashFlowSvg(points, currency) {
     </svg>`;
 }
 
-function renderBudgets() {
-  const spent = monthAggregate(monthKey(todayISO())).categoryExpenseBaseCents || {};
-  $("#budget-list").innerHTML = state.budgets.map((b) => {
-    const used = spent[b.category] || 0;
-    const pct = b.monthlyLimitCents ? used / b.monthlyLimitCents * 100 : 0;
-    return swipeWrap(`<div class="row swipe-inner"><div class="grow">
-        <div class="title">${esc(b.category)}</div>
-        <div class="bar-track" style="margin-top:.4rem">
-          <div class="bar-fill ${pct > 100 ? "over" : ""}"
-               style="width:${Math.min(100, pct).toFixed(1)}%"></div></div>
-        <div class="meta">${fmt(used)} of ${fmt(b.monthlyLimitCents)} this month (${pct.toFixed(0)}%)</div>
-      </div>
-    </div>`, "edit-budget", "delete-budget", b.id, b.category + " budget");
-  }).join("") || '<p class="empty">No budgets yet. Limits are in base currency, per month.</p>';
-}
-
 function recurringOccurrences(item, fromISO, toISO) {
   const dates = [];
   let d = new Date(item.nextDate + "T00:00:00");
@@ -1722,7 +1706,7 @@ function renderAll() {
   if (!state) return;
   // Isolate each tab: one tab throwing must not leave later tabs blank.
   for (const render of [renderOverview, renderTransactions, renderAccounts,
-      renderRegister, renderReports, renderCashFlow, renderBudgets,
+      renderRegister, renderReports, renderCashFlow,
       renderForecast, renderSettings]) {
     try { render(); }
     catch (e) { console.error(render.name, e); }
@@ -1978,24 +1962,6 @@ function reconcileForm(account) {
     } else {
       persist();
     }
-  });
-}
-
-function budgetForm(existing) {
-  const b = existing || {category: "Food & drink", monthlyLimitCents: 0};
-  openForm(existing ? "Edit budget" : "Add budget", [
-    {name: "category", label: "Category", value: b.category, list: "category-list"},
-    {name: "limit", label: "Monthly limit (" + state.baseCurrency + ")",
-     type: "number", step: "0.01", required: true,
-     value: b.monthlyLimitCents ? b.monthlyLimitCents / 100 : ""}
-  ], (d) => {
-    const limit = parseMoney(d.limit);
-    if (!(limit > 0)) throw new Error("Limit must be positive.");
-    const record = {id: existing ? existing.id : nextId(state.budgets),
-      category: d.category || "Other", monthlyLimitCents: limit};
-    if (existing) Object.assign(existing, record);
-    else state.budgets.push(record);
-    persist();
   });
 }
 
@@ -2702,10 +2668,6 @@ function handleItemAction(action, id, btn) {
     } else if (confirmDelete("account")) {
       state.accounts = state.accounts.filter((a) => a.id !== id); persist();
     }
-  } else if (action === "edit-budget") {
-    budgetForm(state.budgets.find((b) => b.id === id));
-  } else if (action === "delete-budget" && confirmDelete("budget")) {
-    state.budgets = state.budgets.filter((b) => b.id !== id); persist();
   } else if (action === "edit-recurring") {
     recurringForm(state.recurring.find((r) => r.id === id));
   } else if (action === "delete-recurring" && confirmDelete("recurring item")) {
@@ -2820,7 +2782,7 @@ $("#tabs").addEventListener("click", (e) => {
   if (state) {
     const renders = {overview: renderOverview, transactions: renderTransactions,
       accounts: renderAccounts, reports: renderReports,
-      cashflow: renderCashFlow, budgets: renderBudgets,
+      cashflow: renderCashFlow,
       forecast: renderForecast, settings: renderSettings};
     try { renders[btn.dataset.tab]?.(); }
     catch (e) { console.error(btn.dataset.tab, e); }
@@ -2875,7 +2837,6 @@ if (window.matchMedia) {
 }
 $("#add-tx-btn").onclick = () => txForm(null);
 $("#add-account-btn").onclick = () => accountForm(null);
-$("#add-budget-btn").onclick = () => budgetForm(null);
 $("#add-recurring-btn").onclick = () => recurringForm(null);
 $("#add-rate-btn").onclick = () => rateForm();
 $("#tx-search").oninput = renderTransactions;

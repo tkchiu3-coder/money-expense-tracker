@@ -12,7 +12,7 @@ file per month to minimize data loading (schemaVersion 2, "monthly"):
   `accountDeltas` (balance movement per account, in that account's
   currency), `accountTxCounts`, and `accountFlowBaseCents`
   (`{accountId: {in, out}}`, income/expense in base currency). These
-  aggregates are enough for balances, overview, budgets, forecast and
+  aggregates are enough for balances, overview, forecast and
   the last-6-months report without downloading transaction files.
 - `money-expense-tracker-YYYY-MM.json` — one per month:
   `{schemaVersion: 2, month: "YYYY-MM", transactions: [...]}`.
