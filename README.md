@@ -107,6 +107,13 @@ negative when money is owed (derived: opening balance + sum of
   refresh within the tab does not sign you out. Tokens last about an
   hour, then the app redirects to Google again.
 - Import/Export JSON buttons in Settings work in both modes.
+- Account order (v2 UI): with Overview **Protected** off, drag an
+  account by its ⠿ handle to reorder within its Cash/Credit/Bank
+  group, or drop it into another group to change its type (credit
+  limit / statement / due day are kept if moved back). Order is the
+  optional `sortOrder` field on each account in the index; until the
+  first reorder groups are alphabetical. The old UI ignores
+  `sortOrder` and keeps it intact on save.
   Import JSON replaces all data.
 - **Import CSV** (Settings) appends old records without wiping current
   data. Headers are auto-detected case-insensitively in English or

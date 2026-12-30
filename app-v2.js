@@ -1168,10 +1168,80 @@ function v2WireUiSwitch() {
    group. Names starting with Z are archived: shown under a collapsed
    "Archived" toggle per group until expanded. */
 const overviewArchivedExpanded = new Set();
+
+/* ---- Account order (v2 drag-and-drop) ----
+   Accounts carry an optional sortOrder in the index. Until the first
+   reorder none is set and groups display alphabetically; the first
+   reorder (or adding an account) assigns orders preserving the
+   current display, then custom order applies within each group
+   everywhere (Overview, Accounts, Register selector, dropdowns).
+   The old UI ignores sortOrder (unknown fields survive its
+   load/save), so switching back is harmless. */
+const accountNameCompare = (x, y) => x.name.localeCompare(y.name,
+  undefined, {sensitivity: "base", numeric: true});
+function accountOrderCompare(x, y) {
+  const xo = Number.isFinite(x.sortOrder) ? x.sortOrder : null;
+  const yo = Number.isFinite(y.sortOrder) ? y.sortOrder : null;
+  if (xo !== null && yo !== null && xo !== yo) return xo - yo;
+  if (xo !== null && yo === null) return -1; // unordered append after
+  if (xo === null && yo !== null) return 1;
+  return accountNameCompare(x, y);
+}
+const sortedAccounts = (list) => [...list].sort(accountOrderCompare);
+const ACCOUNT_TYPE_RANK = {cash: 0, credit: 1, bank: 2};
+function orderedAccounts() {
+  return [...state.accounts].sort((x, y) =>
+    ((ACCOUNT_TYPE_RANK[x.type] ?? 3) - (ACCOUNT_TYPE_RANK[y.type] ?? 3)) ||
+    accountOrderCompare(x, y));
+}
+function ensureAccountOrders(accounts) {
+  for (const type of [...new Set(accounts.map((a) => a.type))]) {
+    sortedAccounts(accounts.filter((a) => a.type === type))
+      .forEach((a, i) => { a.sortOrder = (i + 1) * 10; });
+  }
+}
+function nextAccountSortOrder(type) {
+  ensureAccountOrders(state.accounts);
+  const inGroup = state.accounts.filter((a) => a.type === type);
+  return inGroup.length
+    ? Math.max(...inGroup.map((a) => a.sortOrder)) + 10 : 10;
+}
+/* Move account `id` into group `targetType`, before account
+   `beforeId` (null = end of group). Cross-group moves change the
+   account type; other fields (credit limit, statement/due day,
+   currency, balances) are untouched, so moving back restores them.
+   Returns false for a no-op (same place) or invalid target. */
+function applyAccountMove(accounts, id, targetType, beforeId) {
+  const acct = accounts.find((a) => a.id === id);
+  if (!acct || !(targetType in ACCOUNT_TYPE_RANK)) return false;
+  if (beforeId === id) return false;
+  const before = beforeId == null ? null
+    : accounts.find((a) => a.id === beforeId);
+  if (beforeId != null && (!before || before.type !== targetType)) {
+    return false;
+  }
+  if (acct.type === targetType) {
+    const list = sortedAccounts(accounts.filter((a) => a.type === targetType));
+    const next = list[list.indexOf(acct) + 1];
+    if ((next ? next.id : null) === (beforeId ?? null)) return false;
+  }
+  const sourceType = acct.type;
+  ensureAccountOrders(accounts);
+  const targetList = sortedAccounts(accounts.filter(
+    (a) => a.type === targetType && a.id !== id));
+  acct.type = targetType;
+  const at = before ? targetList.indexOf(before) : targetList.length;
+  targetList.splice(at, 0, acct);
+  targetList.forEach((a, i) => { a.sortOrder = (i + 1) * 10; });
+  if (sourceType !== targetType) {
+    sortedAccounts(accounts.filter((a) => a.type === sourceType))
+      .forEach((a, i) => { a.sortOrder = (i + 1) * 10; });
+  }
+  return true;
+}
+
 function overviewAccountsHtml() {
   if (!state.accounts.length) return '<p class="empty">No accounts yet.</p>';
-  const byName = (x, y) => x.name.localeCompare(y.name, undefined,
-    {sensitivity: "base", numeric: true});
   const isArchived = (a) => /^z/i.test(a.name.trim());
   const groups = [["cash", "Cash"], ["credit", "Credit"], ["bank", "Bank"]];
   const anyArchived = state.accounts.some(isArchived);
@@ -1189,12 +1259,16 @@ function overviewAccountsHtml() {
     </label>
     ${anyArchived ? `<button class="small" type="button"
       data-action="toggle-all-archived">${allExpanded
-        ? "Collapse all" : "Expand all"}</button>` : ""}</div>`;
+        ? "Collapse all" : "Expand all"}</button>` : ""}</div>
+    ${overviewProtected ? "" : `<p class="meta drag-hint">Drag ⠿ to
+      reorder — drop into another group to change its type.</p>`}`;
   for (const [type, label] of groups) {
     const inGroup = state.accounts.filter((a) => a.type === type);
-    if (!inGroup.length) continue;
-    const active = inGroup.filter((a) => !isArchived(a)).sort(byName);
-    const archived = inGroup.filter(isArchived).sort(byName);
+    // Empty groups stay visible while unprotected so an account can
+    // be dropped into them (changing its type).
+    if (!inGroup.length && overviewProtected) continue;
+    const active = sortedAccounts(inGroup.filter((a) => !isArchived(a)));
+    const archived = sortedAccounts(inGroup.filter(isArchived));
     const subtotal = inGroup.reduce((sum, a) => {
       const base = toBaseCents(a.balanceCents, a.currency);
       return base === null ? sum : sum + base;
@@ -1202,13 +1276,17 @@ function overviewAccountsHtml() {
     /* Each group is its own tinted section (v2-group-<type> sets the
        accent/band colours in CSS) so Cash / Credit / Bank read as
        clearly separated blocks, not one continuous card list. */
-    html += `<section class="v2-acct-group v2-group-${type}">
+    html += `<section class="v2-acct-group v2-group-${type}"
+      data-account-group="${type}">
       <div class="v2-group-band">
       <div class="grow"><span class="day-title">${label}</span>
       <span class="meta">(${inGroup.length})</span></div>
       <div class="amount ${subtotal < 0 ? "neg" : ""}">${fmt(subtotal)}</div>
       </div>`;
     html += active.map(accountRow).join("");
+    if (!inGroup.length) {
+      html += '<p class="empty v2-drop-empty">Drop account here</p>';
+    }
     if (archived.length) {
       const expanded = overviewArchivedExpanded.has(type);
       html += `<button class="archived-toggle" type="button"
@@ -1306,10 +1384,10 @@ let overviewProtected = true;
 /* Accounts view: Z-prefixed (archived) accounts hidden until toggled on. */
 let accountsShowArchived = false;
 function swipeWrap(inner, clickAction, deleteAction, id, label, grid,
-    noDelete) {
+    noDelete, extraAttrs) {
   return `<div class="swipe-wrap${grid ? " grid" : ""}" tabindex="0"
     role="button" data-action="${clickAction}" data-delete-action="${deleteAction}"
-    data-id="${id}" aria-label="${esc(label)} — activate to ${
+    data-id="${id}"${extraAttrs || ""} aria-label="${esc(label)} — activate to ${
       clickAction === "open-register" ? "open register" : "edit"
     }${noDelete ? " (protected: delete disabled)" : ", swipe left to delete"}">
     <div class="swipe-bg" aria-hidden="true">Delete</div>${inner}</div>`;
@@ -1325,6 +1403,9 @@ function accountRow(a) {
     a.lastReconciledDate ? "reconciled " + a.lastReconciledDate : ""
   ].filter(Boolean).join(" · ");
   return swipeWrap(`<div class="row swipe-inner">
+    ${overviewProtected ? "" : `<span class="drag-handle"
+      data-drag-handle="${a.id}" title="Drag to reorder"
+      aria-hidden="true">⠿</span>`}
     ${v2IconChip(a.name, a.type)}
     <div class="grow"><div class="title">${esc(a.name)}</div>
       <div class="meta">${esc(extra)}</div></div>
@@ -1334,7 +1415,8 @@ function accountRow(a) {
         ? `<div class="meta">≈ ${fmt(base)}</div>` : ""}
     </div>
   </div>`, "edit-account", "delete-account", a.id, a.name, false,
-    overviewProtected);
+    overviewProtected,
+    ` data-account-row="1" data-account-type="${esc(a.type)}"`);
 }
 
 /* Accounts tab row for a selected month: Begin (opening + earlier
@@ -1421,8 +1503,8 @@ function renderAccounts() {
   const groupCards = groups.map(([type, label]) => {
     const all = type === "other" ? otherAccounts
       : state.accounts.filter((a) => a.type === type);
-    const accounts = accountsShowArchived ? all
-      : all.filter((a) => !isArchived(a));
+    const accounts = sortedAccounts(accountsShowArchived ? all
+      : all.filter((a) => !isArchived(a)));
     if (!accounts.length) return "";
     return `<div class="v2-group-card v2-group-${type}"><div class="account-group-head account-grid-row">
         <div class="day-title">${label} <span class="meta">(${accounts.length})</span></div>
@@ -1663,7 +1745,7 @@ function renderTransactions() {
   }
   const sel = $("#tx-filter-account");
   const current = sel.value;
-  sel.innerHTML = '<option value="">All accounts</option>' + state.accounts
+  sel.innerHTML = '<option value="">All accounts</option>' + orderedAccounts()
     .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
   sel.value = current;
 }
@@ -1730,13 +1812,11 @@ function renderRegister() {
   const account = accountById(registerAccountId);
   // Account selector: grouped Cash / Credit / Bank, alphabetical,
   // archived (Z…) accounts included.
-  const byName = (x, y) => x.name.localeCompare(y.name, undefined,
-    {sensitivity: "base", numeric: true});
   const sel = $("#register-account");
   sel.innerHTML = [["cash", "Cash"], ["credit", "Credit"], ["bank", "Bank"]]
     .map(([type, label]) => {
-      const accounts = state.accounts.filter((a) => a.type === type)
-        .sort(byName);
+      const accounts = sortedAccounts(
+        state.accounts.filter((a) => a.type === type));
       return accounts.length
         ? `<optgroup label="${label}">` + accounts.map((a) =>
             `<option value="${a.id}">${esc(a.name)}</option>`).join("") +
@@ -1873,7 +1953,7 @@ function renderCashFlow() {
   if (cfFrom > cfTo) [cfFrom, cfTo] = [cfTo, cfFrom];
   const sel = $("#cf-account");
   const selCurrent = sel.value;
-  sel.innerHTML = '<option value="">All Accounts</option>' + state.accounts
+  sel.innerHTML = '<option value="">All Accounts</option>' + orderedAccounts()
     .map((a) => `<option value="${a.id}">${esc(a.name)} (${esc(a.currency)})</option>`).join("");
   sel.value = cfAccountId || selCurrent || "";
   cfAccountId = sel.value;
@@ -2125,7 +2205,7 @@ function openForm(title, fields, onSubmit, onOpen) {
   if (onOpen) onOpen(form);
 }
 
-const accountOptions = (selected) => state.accounts.map((a) =>
+const accountOptions = (selected) => orderedAccounts().map((a) =>
   ({value: a.id, label: a.name + " (" + a.currency + ")"}));
 const currencyOptions = () => CURRENCIES.slice();
 
@@ -2270,6 +2350,8 @@ function accountForm(existing) {
     const record = {
       id: existing ? existing.id : nextId(state.accounts),
       name: d.name.trim(), type: d.type, currency: d.currency,
+      sortOrder: existing && existing.type === d.type
+        ? existing.sortOrder : nextAccountSortOrder(d.type),
       openingBalanceCents: parseMoney(d.opening) || 0,
       balanceCents: 0,
       creditLimitCents: d.creditLimit ? parseMoney(d.creditLimit) : null,
@@ -3142,10 +3224,133 @@ function endSwipe(e, cancelled) {
 }
 document.addEventListener("pointerup", (e) => endSwipe(e, false));
 document.addEventListener("pointercancel", (e) => endSwipe(e, true));
+
+/* ---- Account drag-and-drop (Overview, Protected OFF only) ----
+   Drag starts only from the ⠿ handle (touch-action:none), so row
+   click-edit, swipe-delete and page scroll are never hijacked.
+   A fixed-position ghost follows the pointer; the drop target is
+   the group section under the pointer and the first row whose
+   midpoint is below it (null = end of group, incl. empty groups).
+   Esc / pointercancel / dropping outside a group = no change. */
+let accountDrag = null;
+function clearDropIndicators() {
+  document.querySelectorAll(".drop-before, .drop-end, .drop-group")
+    .forEach((el) => el.classList.remove(
+      "drop-before", "drop-end", "drop-group"));
+}
+function accountDropTarget(x, y, dragId) {
+  const el = document.elementFromPoint(x, y);
+  const section = el && el.closest
+    ? el.closest("[data-account-group]") : null;
+  if (!section) return null;
+  const rows = [...section.querySelectorAll("[data-account-row]")]
+    .filter((r) => Number(r.dataset.id) !== dragId);
+  for (const row of rows) {
+    const rect = row.getBoundingClientRect();
+    if (y < rect.top + rect.height / 2) {
+      return {type: section.dataset.accountGroup,
+        beforeId: Number(row.dataset.id), row, section};
+    }
+  }
+  return {type: section.dataset.accountGroup, beforeId: null,
+    row: null, section};
+}
+function endAccountDrag(cancelled) {
+  const drag = accountDrag;
+  if (!drag) return;
+  accountDrag = null;
+  if (drag.ghost) drag.ghost.remove();
+  drag.wrap.classList.remove("drag-source");
+  clearDropIndicators();
+  suppressSwipeClickUntil = Date.now() + 400;
+  if (!drag.engaged) return;
+  if (!cancelled && drag.target &&
+      applyAccountMove(state.accounts, drag.id, drag.target.type,
+        drag.target.beforeId)) {
+    persist(); // saves index (order + type) with conflict handling
+  } else {
+    renderOverview(); // snap back, nothing changed
+  }
+}
+document.addEventListener("pointerdown", (e) => {
+  const handle = e.target.closest
+    ? e.target.closest("[data-drag-handle]") : null;
+  if (!handle || !state || overviewProtected ||
+      (e.pointerType === "mouse" && e.button !== 0)) return;
+  const wrap = handle.closest("[data-account-row]");
+  if (!wrap) return;
+  e.preventDefault();
+  e.stopPropagation(); // keep swipe-delete out of this gesture
+  accountDrag = {id: Number(handle.dataset.dragHandle), wrap,
+    pointerId: e.pointerId, startY: e.clientY, engaged: false,
+    ghost: null, target: null};
+}, true);
+document.addEventListener("pointermove", (e) => {
+  const drag = accountDrag;
+  if (!drag || e.pointerId !== drag.pointerId) return;
+  const dy = e.clientY - drag.startY;
+  if (!drag.engaged) {
+    if (Math.abs(dy) < 6) return;
+    drag.engaged = true;
+    const rect = drag.wrap.getBoundingClientRect();
+    drag.ghost = drag.wrap.cloneNode(true);
+    drag.ghost.classList.add("drag-ghost");
+    drag.ghost.removeAttribute("data-account-row");
+    Object.assign(drag.ghost.style, {left: rect.left + "px",
+      top: rect.top + "px", width: rect.width + "px"});
+    drag.ghostTop = rect.top;
+    document.body.appendChild(drag.ghost);
+    drag.wrap.classList.add("drag-source");
+    try { drag.wrap.setPointerCapture(e.pointerId); } catch (_) {}
+  }
+  e.preventDefault();
+  drag.ghost.style.top = (drag.ghostTop + dy) + "px";
+  if (e.clientY < 70) window.scrollBy(0, -14);
+  else if (e.clientY > window.innerHeight - 70) window.scrollBy(0, 14);
+  drag.target = accountDropTarget(e.clientX, e.clientY, drag.id);
+  clearDropIndicators();
+  if (drag.target) {
+    drag.target.section.classList.add("drop-group");
+    if (drag.target.row) drag.target.row.classList.add("drop-before");
+    else drag.target.section.classList.add("drop-end");
+  }
+});
+document.addEventListener("pointerup", (e) => {
+  if (accountDrag && e.pointerId === accountDrag.pointerId) {
+    endAccountDrag(false);
+  }
+});
+document.addEventListener("pointercancel", (e) => {
+  if (accountDrag && e.pointerId === accountDrag.pointerId) {
+    endAccountDrag(true);
+  }
+});
+
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") v2CloseMore();
+  if (e.key === "Escape") {
+    if (accountDrag) { endAccountDrag(true); return; }
+    v2CloseMore();
+  }
   const wrap = e.target.closest && e.target.closest(".swipe-wrap");
   if (!wrap || !state) return;
+  if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown") &&
+      wrap.dataset.accountRow && !overviewProtected) {
+    e.preventDefault();
+    const acct = accountById(Number(wrap.dataset.id));
+    const list = sortedAccounts(
+      state.accounts.filter((a) => a.type === acct.type));
+    const i = list.indexOf(acct);
+    const beforeId = e.key === "ArrowUp"
+      ? (list[i - 1] ? list[i - 1].id : acct.id)
+      : (list[i + 2] ? list[i + 2].id : null);
+    if (applyAccountMove(state.accounts, acct.id, acct.type, beforeId)) {
+      persist();
+      const row = document.querySelector(
+        `[data-account-row][data-id="${acct.id}"]`);
+      if (row) row.focus();
+    }
+    return;
+  }
   if (e.key === "Enter" || e.key === " ") {
     e.preventDefault();
     handleItemAction(wrap.dataset.action, Number(wrap.dataset.id), wrap);
