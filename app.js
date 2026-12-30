@@ -102,12 +102,20 @@ const todayISO = () => {
   return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") +
     "-" + String(d.getDate()).padStart(2,"0");
 };
+/* Money display: HKD amounts show a plain $ (never HK$), whatever the
+   base currency; every other currency keeps its Intl prefix/code. */
 const fmt = (cents, currency) => {
+  const cur = currency || state.baseCurrency;
   const v = (cents || 0) / 100;
   try {
-    return new Intl.NumberFormat("en-HK",
-      {style:"currency", currency: currency || state.baseCurrency}).format(v);
-  } catch { return (currency || "") + " " + v.toFixed(2); }
+    const s = new Intl.NumberFormat("en-HK",
+      {style:"currency", currency: cur}).format(v);
+    return cur === "HKD" ? s.replace("HK$", "$") : s;
+  } catch {
+    return cur === "HKD"
+      ? (v < 0 ? "-$" : "$") + Math.abs(v).toFixed(2)
+      : (cur || "") + " " + v.toFixed(2);
+  }
 };
 const parseMoney = (str) => {
   const v = parseFloat(String(str).replace(/,/g, ""));
@@ -1823,7 +1831,8 @@ function cashFlowSvg(points, currency) {
       esc(formatMonthLabel(points[i].mk))}</text>`;
   }).join("");
   return `<p class="hint">Cumulative balance · Unit: ${
-      inThousands ? "thousand (" + esc(currency) + ")" : esc(currency)}
+      inThousands ? "thousand (" + (currency === "HKD" ? "$" : esc(currency)) + ")"
+        : currency === "HKD" ? "$" : esc(currency)}
       · tap or drag on the chart for a month and its balance</p>
     <div class="cf-chart-wrap">
     <svg viewBox="0 0 ${W} ${H}" class="cf-svg" tabindex="0" role="img"
