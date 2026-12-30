@@ -478,12 +478,17 @@ dialog h2, #form-title { margin-top: 0; }
    ================================================================== */
 
 /* Home layout: hero+quick and donut side by side on desktop,
-   stacked below. At 1040px container the content column is
-   1008px, so each home column is (1008 - 16 gap) / 2 = 496px. */
+   Recent transactions spanning the full width below them,
+   stacked on mobile. At 1040px container the content column is
+   1008px, so each home column is (1008 - 16 gap) / 2 = 496px
+   and the full-width recent card is 1008px. */
 .v2-home-grid { display: grid; gap: 1rem; margin: 1rem 0; align-items: start; }
 .v2-hero-wrap { display: grid; gap: 1rem; min-width: 0; }
 @media (min-width: 860px) {
-  .v2-home-grid { grid-template-columns: 1fr 1fr; }
+  .v2-home-grid { grid-template-columns: 1fr 1fr; align-items: stretch; }
+  /* Recent transactions occupies the whole container width
+     (the donut card is also .v2-card, hence the distinct class). */
+  .v2-home-grid > .v2-recent-card { grid-column: 1 / -1; }
 }
 
 /* Hero: indigo gradient card, white text, soft decorative glow. */

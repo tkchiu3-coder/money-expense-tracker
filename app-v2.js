@@ -1378,7 +1378,7 @@ function renderOverview() {
         </div>
       </div>
       ${v2DonutCardHtml(agg, currentMk)}
-      <div class="v2-card">
+      <div class="v2-card v2-recent-card">
         <div class="v2-card-head"><span>Recent transactions</span>
           <button class="v2-card-link" type="button"
             data-v2-nav="transactions">See all</button></div>
