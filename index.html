@@ -48,19 +48,17 @@
     <button data-tab="settings" type="button">Settings</button>
   </nav>
 
-  <!-- Category filter applies to Transactions only; shown on that tab. -->
-  <div class="toolbar" id="category-bar" hidden>
-    <label>Category
-      <select id="category-filter"><option value="">All categories</option></select>
-    </label>
-    <span id="category-summary" class="hint"></span>
-  </div>
-
   <section id="tab-overview" class="tab active"></section>
 
   <section id="tab-transactions" class="tab">
-    <div class="toolbar">
+    <!-- Category filter + Add on one row; category bar is
+         Transactions-only (app.js toggles its hidden state). -->
+    <div class="toolbar tx-row" id="category-bar" hidden>
+      <select id="category-filter" aria-label="Category"><option value="">All categories</option></select>
       <button id="add-tx-btn" type="button" class="primary">+ Add transaction</button>
+      <span id="category-summary" class="hint"></span>
+    </div>
+    <div class="toolbar tx-row">
       <label>Month
         <button id="tx-month-prev-year" type="button" title="Previous year">«</button>
         <button id="tx-month-prev" type="button" title="Previous month">‹</button>
@@ -68,8 +66,10 @@
         <button id="tx-month-next" type="button" title="Next month">›</button>
         <button id="tx-month-next-year" type="button" title="Next year">»</button>
       </label>
-      <input id="tx-search" type="search" placeholder="Search note / category (this month)">
-      <select id="tx-filter-account"><option value="">All accounts</option></select>
+    </div>
+    <div class="toolbar tx-row">
+      <input id="tx-search" type="search" placeholder="Search note / category" aria-label="Search note or category, this month">
+      <select id="tx-filter-account" aria-label="Account filter"><option value="">All accounts</option></select>
     </div>
     <div id="tx-list"></div>
   </section>

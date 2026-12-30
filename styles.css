@@ -228,3 +228,16 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 #form-fields .form-row label[data-field="currency"] { flex: 0 1 120px; }
 #form-fields .form-row label[data-field="kind"] { flex: 0 1 130px; }
 #form-fields label[hidden] { display: none; }
+
+/* Transactions header: compact paired rows.
+   Row 1: category select + Add button. Row 3: search + account filter.
+   At 390px the content column is 358px (1rem page padding each side);
+   flex:1 + min-width:0 lets both controls share it without overlap. */
+.toolbar.tx-row { flex-wrap: nowrap; margin: .5rem 0; }
+#category-bar { margin-top: .75rem; flex-wrap: wrap; }
+#category-filter { flex: 1 1 0; min-width: 0; max-width: 340px; }
+#add-tx-btn { flex: none; white-space: nowrap; padding: .5rem .7rem; }
+#category-summary { flex: 1 1 100%; }
+#category-summary:empty { display: none; }
+#tx-search { flex: 1 1 0; min-width: 0; max-width: 340px; }
+#tx-filter-account { flex: 1 1 0; min-width: 0; max-width: 260px; }
