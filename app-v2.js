@@ -3461,7 +3461,15 @@ function endSwipe(e, cancelled) {
   swipeState = null;
   if (!sw.engaged) return;
   suppressSwipeClickUntil = Date.now() + 400;
-  const shouldDelete = !cancelled &&
+  /* A long/fast row swipe is a pager gesture, not a delete
+     (see viewSwipeOutcome); it must never delete, even at the
+     last view where no next view exists. */
+  const vs = viewSwipe;
+  const pagerIntent = !!(vs && vs.id === e.pointerId &&
+    (vs.pagerLatched || viewSwipeOutcome(
+      e.clientX - sw.startX, e.clientY - sw.startY,
+      viewSwipeOpts(vs, e.clientX, performance.now())) === "next"));
+  const shouldDelete = !cancelled && !pagerIntent &&
     swipeShouldDelete(sw.dx, sw.wrap.offsetWidth);
   const snapBack = () => {
     if (!sw.inner.isConnected) return;
@@ -3480,31 +3488,66 @@ function endSwipe(e, cancelled) {
 document.addEventListener("pointerup", (e) => endSwipe(e, false));
 document.addEventListener("pointercancel", (e) => endSwipe(e, true));
 
-/* ---- Swipe left/right to change view ----
+/* ---- Swipe left/right to change view (pager) ----
    Swipe left = next view, swipe right = previous view, in tab
    order, stopping at both ends (no wrap). Register counts as the
-   Accounts position. The gesture only starts on non-interactive
-   areas — header, summary hero, section/day/group titles, cards,
-   empty background, screen edges of those areas — never on item
-   rows (their swipe-left is delete), buttons/inputs/selects,
-   the drag handle, charts, horizontally scrolling areas, or
-   while a dialog / month picker / More sheet is open. Vertical
-   movement cancels it, so page scrolling is untouched. The
-   switch itself clicks the matching #tabs button, reusing the
-   existing tab handler (active states, bottom nav, renders,
-   Overview Protected reset). */
+   Accounts position. The gesture works ANYWHERE on the main
+   content — background, cards, summary hero, header and item
+   rows — like a pager. Row swipe-left-to-delete survives by
+   distance: releasing a row swipe in the delete zone (armed at
+   ~80px, up to the pager threshold) deletes; continuing past
+   the pager threshold (>=140px, >=35% of viewport width capped
+   at 240px, or a fast flick >=120px at >=1px/ms) cancels the
+   delete (row snaps back, disarmed) and pages instead. Row
+   swipe-right pages with the normal 60px threshold. Buttons/
+   inputs/selects, the drag handle, charts, horizontally
+   scrolling areas and open dialogs/month picker/More sheet
+   never start it; vertical movement cancels it, so page
+   scrolling is untouched. touch-action:pan-y plus a
+   non-passive touchmove preventDefault once horizontal keeps
+   iOS Safari from treating the swipe as scroll/history as far
+   as the web allows (the extreme screen edge may still trigger
+   Safari's own back/forward gesture). The switch clicks the
+   matching #tabs button, reusing the existing tab handler. */
 /* view-swipe:start (pure helpers, unit-tested under node) */
 const VIEW_SWIPE_ORDER = ["overview", "transactions", "accounts",
   "reports", "cashflow", "forecast", "settings"];
 const VIEW_SWIPE_MIN_PX = 60;
-function viewSwipeTarget(tab, dx) {
-  if (Math.abs(dx) < VIEW_SWIPE_MIN_PX) return null;
+const VIEW_SWIPE_ROW_LEFT_MIN_PX = 140;
+const VIEW_SWIPE_ROW_LEFT_MAX_PX = 240;
+const VIEW_SWIPE_FLICK_MIN_PX = 120;
+const VIEW_SWIPE_FLICK_VELOCITY = 1.0; // px/ms, leftward magnitude
+function viewSwipeRowLeftPagerPx(viewportWidth) {
+  const w = Number(viewportWidth) > 0 ? Number(viewportWidth) : 390;
+  return Math.min(VIEW_SWIPE_ROW_LEFT_MAX_PX,
+    Math.max(VIEW_SWIPE_ROW_LEFT_MIN_PX, w * 0.35));
+}
+function viewSwipeIsPagerDx(dx, opts) {
+  opts = opts || {};
+  if (dx >= 0) return dx >= VIEW_SWIPE_MIN_PX;
+  if (!opts.row) return dx <= -VIEW_SWIPE_MIN_PX;
+  return dx <= -viewSwipeRowLeftPagerPx(opts.viewportWidth) ||
+    (dx <= -VIEW_SWIPE_FLICK_MIN_PX &&
+     (opts.velocity || 0) <= -VIEW_SWIPE_FLICK_VELOCITY);
+}
+function viewSwipeTarget(tab, dx, opts) {
+  if (!viewSwipeIsPagerDx(dx, opts)) return null;
   const i = VIEW_SWIPE_ORDER.indexOf(
     tab === "register" ? "accounts" : tab);
   if (i < 0) return null;
   const j = i + (dx < 0 ? 1 : -1);
   return j >= 0 && j < VIEW_SWIPE_ORDER.length
     ? VIEW_SWIPE_ORDER[j] : null;
+}
+/* "next"/"prev" = pager intent (even at the ends, where no view
+   changes — a long row swipe there must not fall through to
+   delete); "delete-zone" = row swipe-left released short of the
+   pager threshold; "none" = neither. */
+function viewSwipeOutcome(dx, dy, opts) {
+  if (viewSwipeClassify(dx, dy) === "vertical") return "none";
+  if (viewSwipeIsPagerDx(dx, opts)) return dx < 0 ? "next" : "prev";
+  if (opts && opts.row && dx <= -48) return "delete-zone";
+  return "none";
 }
 function viewSwipeClassify(dx, dy) {
   if (Math.abs(dy) > 14 && Math.abs(dy) >= Math.abs(dx))
@@ -3514,8 +3557,9 @@ function viewSwipeClassify(dx, dy) {
   return "pending";
 }
 function viewSwipeStartAllowed(f) {
+  /* Rows are allowed: distance arbitrates delete vs pager. */
   return !!(f && f.appVisible && !f.dialogOpen && !f.interactive &&
-    !f.row && !f.chart && !f.horizontalScroll && !f.hasSelection);
+    !f.chart && !f.horizontalScroll && !f.hasSelection);
 }
 /* view-swipe:end */
 let viewSwipe = null;
@@ -3531,6 +3575,18 @@ function viewSwipeInHScroll(el) {
     }
   }
   return false;
+}
+function viewSwipeVelocity(vs, x, t) {
+  const samples = vs.samples || [];
+  let first = null;
+  for (const s of samples) if (s.t >= t - 120) { first = s; break; }
+  if (first && t - first.t >= 30) return (x - first.x) / (t - first.t);
+  const dt = t - vs.startT;
+  return dt > 0 ? (x - vs.startX) / dt : 0;
+}
+function viewSwipeOpts(vs, x, t) {
+  return {row: vs.row, viewportWidth: vs.viewportWidth,
+    velocity: viewSwipeVelocity(vs, x, t)};
 }
 function viewSwipeCleanup(snap) {
   const vs = viewSwipe;
@@ -3557,27 +3613,40 @@ document.addEventListener("pointerdown", (e) => {
   if (!t || !t.closest) return;
   const app = $("#app");
   const sel = window.getSelection && window.getSelection();
+  const wrap = t.closest(".swipe-wrap");
+  /* A row only needs the long-swipe arbitration when its
+     swipe-left can actually delete; protected rows page at the
+     normal threshold like background. */
+  const rowDelete = !!wrap && !(overviewProtected && wrap.closest("#tab-overview") &&
+        wrap.dataset.deleteAction === "delete-account");
+  const act = t.closest("[data-action]");
   const allowed = viewSwipeStartAllowed({
     appVisible: !!(app && !app.hidden),
     dialogOpen: !!document.querySelector(
       "dialog[open], .v2-more-sheet:not([hidden])"),
     interactive: !!t.closest("button, input, select, textarea, a, " +
-      "label, [contenteditable='true'], [data-action], " +
-      "[data-drag-handle], #tabs, .v2-bottom-nav, .v2-more-sheet, " +
-      ".v2-more-backdrop, dialog"),
-    row: !!t.closest(".swipe-wrap"),
+      "label, [contenteditable='true'], [data-drag-handle], " +
+      "#tabs, .v2-bottom-nav, .v2-more-sheet, .v2-more-backdrop, " +
+      "dialog") || !!(act && act !== wrap),
     chart: !!t.closest("#cf-chart, .cf-svg, .v2-donut, svg, canvas"),
     horizontalScroll: viewSwipeInHScroll(t),
     hasSelection: !!(sel && !sel.isCollapsed)
   });
   if (!allowed) return;
   viewSwipe = {id: e.pointerId, startX: e.clientX, startY: e.clientY,
-    dx: 0, engaged: false,
+    startT: performance.now(), dx: 0, engaged: false, pager: false,
+    pagerLatched: false, row: rowDelete,
+    viewportWidth: window.innerWidth || 390,
+    samples: [{x: e.clientX, t: performance.now()}],
     section: document.querySelector(".tab.active")};
 });
 document.addEventListener("pointermove", (e) => {
   const vs = viewSwipe;
   if (!vs || e.pointerId !== vs.id) return;
+  const now = performance.now();
+  vs.samples.push({x: e.clientX, t: now});
+  while (vs.samples.length > 2 && vs.samples[0].t < now - 150)
+    vs.samples.shift();
   const dx = e.clientX - vs.startX, dy = e.clientY - vs.startY;
   const kind = viewSwipeClassify(dx, dy);
   if (!vs.engaged) {
@@ -3588,21 +3657,51 @@ document.addEventListener("pointermove", (e) => {
     if (vs.section) vs.section.classList.add("view-swipe-drag");
   }
   vs.dx = dx;
+  vs.pager = viewSwipeIsPagerDx(dx, viewSwipeOpts(vs, e.clientX, now));
+  if (vs.pager && !vs.pagerLatched) {
+    vs.pagerLatched = true;
+    /* Pager wins over row delete: cancel it and snap the row
+       back disarmed, even if the finger later retreats into
+       the delete zone before release. */
+    const sw = swipeState;
+    if (sw && sw.id === vs.id) {
+      sw.dead = true;
+      if (sw.inner) {
+        sw.inner.classList.remove("swiping");
+        sw.inner.style.transform = "";
+      }
+      if (sw.wrap) sw.wrap.classList.remove("swipe-armed");
+    }
+  }
   if (vs.section && vs.section.isConnected) {
-    // Follow the finger at quarter rate, capped: a hint, not a drag.
-    const shift = Math.max(-48, Math.min(48, dx * 0.25));
+    /* Follow the finger. In the row delete zone the row itself
+       follows instead; past the pager threshold the section
+       takes over from where the threshold was crossed. */
+    let eff = dx;
+    if (vs.row && dx < 0)
+      eff = vs.pager ? Math.min(0, dx + VIEW_SWIPE_FLICK_MIN_PX) : 0;
+    const shift = Math.max(-64, Math.min(64, eff * 0.35));
     vs.section.style.transform = "translateX(" + shift + "px)";
     vs.section.style.opacity =
-      String(1 - Math.min(0.25, Math.abs(dx) / 480));
+      String(1 - Math.min(0.25, Math.abs(eff) / 480));
   }
 });
+/* Once a horizontal gesture is engaged, stop the browser from
+   turning it into scroll / history navigation. */
+document.addEventListener("touchmove", (e) => {
+  if ((viewSwipe && viewSwipe.engaged) ||
+      (swipeState && swipeState.engaged && !swipeState.dead))
+    e.preventDefault();
+}, {passive: false});
 function endViewSwipe(e, cancelled) {
   const vs = viewSwipe;
   if (!vs || e.pointerId !== vs.id) return;
   const dx = e.clientX - vs.startX, dy = e.clientY - vs.startY;
   const target = !cancelled && vs.engaged &&
     viewSwipeClassify(dx, dy) !== "vertical"
-    ? viewSwipeTarget(viewSwipeCurrentTab(), dx) : null;
+    ? viewSwipeTarget(viewSwipeCurrentTab(), dx,
+        viewSwipeOpts(vs, e.clientX, performance.now()))
+    : null;
   if (vs.engaged) suppressSwipeClickUntil = Date.now() + 400;
   viewSwipeCleanup(!target);
   if (!target) return;

@@ -121,11 +121,16 @@ negative when money is owed (derived: opening balance + sum of
 - Overview **Protected** (on by default): clicking an account opens
   its Account Register; turn Protected off to edit/delete accounts
   or reorder them.
-- Swipe left/right on a non-interactive area (header, summary card,
-  titles, background) to move to the next/previous view in tab
-  order (stops at both ends; Register counts as Accounts). Rows
-  keep swipe-left-to-delete; buttons, inputs, charts and dialogs
-  never trigger it.
+- Swipe left/right anywhere on the main content (background,
+  cards, header, rows) to move to the next/previous view in tab
+  order (stops at both ends; Register counts as Accounts). On a
+  row, a short swipe-left released in the delete zone (~80px up
+  to the pager threshold) still deletes; continuing past
+  ~140px (35% of viewport width, capped 240px) or flicking
+  fast (>=120px at >=1px/ms) cancels the delete and pages
+  instead. Buttons, inputs, charts and dialogs never trigger
+  it. Safari's own edge back/forward gesture may still win at
+  the extreme screen edge.
 - Account order (v2 UI): with Overview **Protected** off, drag an
   account by its ⠿ handle to reorder within its Cash/Credit/Bank
   group, or drop it into another group to change its type (credit

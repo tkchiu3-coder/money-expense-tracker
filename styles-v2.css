@@ -157,10 +157,14 @@ nav#tabs button.active {
 }
 .tab { display: none; }
 .tab.active { display: block; }
-/* Swipe left/right to change view (starts only on non-interactive
-   areas; see viewSwipe in the JS). pan-y keeps vertical scrolling
-   native while horizontal moves reach the pointer handlers;
-   the tab bar keeps its own horizontal scrolling. */
+/* Swipe left/right to change view, pager-style anywhere on the
+   main content incl. rows (see viewSwipe in the JS; distance
+   arbitrates row delete vs pager). pan-y keeps vertical
+   scrolling native while horizontal moves reach the pointer
+   handlers; overscroll-behavior-x stops horizontal scroll
+   chaining / history swipe where the browser allows; the tab
+   bar keeps its own horizontal scrolling. */
+html, body { overscroll-behavior-x: none; }
 header, main#app { touch-action: pan-y pinch-zoom; }
 nav#tabs { touch-action: pan-x pan-y pinch-zoom; }
 body.view-swiping { user-select: none; -webkit-user-select: none; }
