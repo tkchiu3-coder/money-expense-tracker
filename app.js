@@ -58,6 +58,45 @@ let changeGen = 0; // bumped on every mutation, for save coalescing
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
   (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+/* Dynamic pulldown width (2026-12-30): every <select> fits its
+   selected option text + padding + chevron, capped by CSS
+   max-width:100% (long names truncate, never overflow).
+   field-sizing:content is not in iOS Safari, so measure with
+   canvas (exact font) — works everywhere. Refit on change,
+   on option repopulation (MutationObserver), after renderAll
+   and after a form opens (programmatic value sets). */
+const _fitCanvas = document.createElement("canvas").getContext("2d");
+function fitSelect(sel) {
+  if (!sel || sel.tagName !== "SELECT") return;
+  const opt = sel.selectedOptions && sel.selectedOptions[0];
+  const text = opt ? opt.textContent.trim() : "";
+  const cs = getComputedStyle(sel);
+  _fitCanvas.font = cs.fontStyle + " " + cs.fontWeight + " " +
+    cs.fontSize + " " + cs.fontFamily;
+  const textW = _fitCanvas.measureText(text).width;
+  const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
+  const border = parseFloat(cs.borderLeftWidth) +
+    parseFloat(cs.borderRightWidth);
+  // Custom chevron (appearance:none) already lives in padding-right;
+  // a native chevron needs its own room.
+  const chevron = cs.appearance === "none" ||
+    cs.webkitAppearance === "none" ? 2 : 28;
+  sel.style.width = Math.max(72, Math.ceil(textW + pad + border + chevron)) + "px";
+}
+function fitAllSelects() {
+  document.querySelectorAll("select").forEach(fitSelect);
+}
+document.addEventListener("change", (e) => {
+  if (e.target && e.target.tagName === "SELECT") fitSelect(e.target);
+});
+let _fitQueued = false;
+new MutationObserver(() => {
+  if (_fitQueued) return;
+  _fitQueued = true;
+  requestAnimationFrame(() => { _fitQueued = false; fitAllSelects(); });
+}).observe(document.documentElement, {childList: true, subtree: true});
+if (document.fonts && document.fonts.ready)
+  document.fonts.ready.then(fitAllSelects);
 const todayISO = () => {
   const d = new Date();
   return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") +
@@ -1856,6 +1895,7 @@ function renderAll() {
     try { render(); }
     catch (e) { console.error(render.name, e); }
   }
+  fitAllSelects();
 }
 
 /* ---------------- forms ---------------- */
@@ -1944,6 +1984,7 @@ function openForm(title, fields, onSubmit, onOpen) {
   };
   $("#form-cancel").onclick = () => dialog.close();
   dialog.showModal();
+  fitAllSelects();
   // No default focus in any add/edit dialog: showModal() natively
   // focuses the first field (highlight + keyboard popup). Park focus
   // on the dialog itself; the user taps the field they want.

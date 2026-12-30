@@ -434,3 +434,25 @@ dialog.month-picker { width: min(400px, 92vw); padding: 1.1rem; }
 .toolbar.register-head label { flex: 1 1 auto; min-width: 0; }
 #register-account { flex: 1 1 0; min-width: 0; }
 .toolbar.register-month-row { flex-wrap: nowrap; margin: .5rem 0; }
+
+/* Dynamic pulldown width (2026-12-30): JS sets each select's
+   width to its selected text; CSS only caps it at the container
+   and lets flex rows shrink it (truncate) instead of stretching.
+   field-sizing is a progressive enhancement where supported. */
+select {
+  field-sizing: content;
+  width: auto; max-width: 100%; min-width: 0;
+  flex: 0 1 auto; text-overflow: ellipsis;
+}
+#category-filter, #tx-filter-account { flex: 0 1 auto; max-width: 100%; }
+#form-fields select { display: block; width: auto; max-width: 100%; }
+.toolbar label:has(> select) { min-width: 0; max-width: 100%; }
+/* Register header: back + title left, "Account" + pulldown pushed
+   to the right when space allows; wraps under on narrow screens. */
+.toolbar.register-head label {
+  flex: 0 1 auto; margin-left: auto; flex-wrap: nowrap;
+}
+#register-account { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+@media (max-width: 560px) {
+  .toolbar.register-head label { margin-left: 0; }
+}
