@@ -1070,7 +1070,16 @@ dialog { border-radius: 24px; }
 
 /* Custom month picker (replaces native picker whose Reset blanks
    the field) + Today button on date fields. */
-input.month-picker-input { cursor: pointer; caret-color: transparent; }
+/* Month field button: one-line label, field look, 48px. Overrides
+   the 40px icon-button sizing for toolbar label buttons. */
+.toolbar label button.month-field, button.month-field {
+  width: auto; height: var(--control-h) !important;
+  min-height: var(--control-h) !important;
+  flex: 1 1 auto; min-width: 0; padding: 0 .9rem;
+  display: inline-flex; align-items: center; justify-content: center;
+  white-space: nowrap; cursor: pointer;
+  background: var(--surface-2); color: var(--text); font-weight: 650;
+}
 dialog.month-picker { width: min(400px, 92vw); padding: 1.1rem; }
 .month-picker-head {
   display: flex; align-items: center; justify-content: space-between;
@@ -1169,7 +1178,7 @@ nav#tabs button { height: var(--control-h); min-height: var(--control-h);
    (358 - "Month" ~52 - 4x40 shift circles - gaps ~28 = ~118px
    field) instead of wrapping. */
 .toolbar label:has(> button) { flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; }
-.toolbar label:has(> button) input[type="month"] { flex: 1 1 auto; min-width: 0; }
+.toolbar label:has(> button) .month-field { flex: 1 1 auto; min-width: 0; }
 
 /* ==================================================================
    Vertical text centering (2026-12-30): heights aligned at 48px

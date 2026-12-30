@@ -336,6 +336,37 @@ function formatMonthLabel(mk) {
   return (MONTH_NAMES[m - 1] || mk) + " " + y;
 }
 
+/* Month fields are BUTTONS, never native month inputs: iOS renders
+   a readonly month input as two stacked lines ("December" / "2026")
+   clipped in the 48px field, and a tap can still invoke the native
+   picker (whose Reset blanks the value). The button shows one line
+   ("Dec 2026"); a value adapter keeps every existing .value read/
+   write and onchange handler working unchanged, and clicking opens
+   only the custom month picker. */
+const MONTH_FIELD_IDS = ["#tx-month", "#account-month", "#register-month",
+                         "#report-month", "#cf-from", "#cf-to"];
+function installMonthFields() {
+  for (const id of MONTH_FIELD_IDS) {
+    const el = document.querySelector(id);
+    if (!el || el.dataset.monthField) continue;
+    let val = monthKeyOf(todayISO());
+    Object.defineProperty(el, "value", {
+      configurable: true,
+      get: () => val,
+      set: (v) => {
+        val = isMonthKey(v) ? v : monthKeyOf(todayISO());
+        el.dataset.monthValue = val;
+        el.textContent = formatMonthLabel(val);
+        el.setAttribute("aria-label",
+          "Month: " + formatMonthLabel(val) + ". Choose month");
+      }
+    });
+    el.dataset.monthField = "1";
+    el.value = val;
+  }
+}
+installMonthFields();
+
 /* Cash Flow series from index aggregates only. Points: the Begin
    balance of `fromMk`, then each month's End balance through `toMk`
    (gap months carry forward). All-accounts values are base currency
@@ -1799,6 +1830,11 @@ function openForm(title, fields, onSubmit, onOpen) {
   };
   $("#form-cancel").onclick = () => dialog.close();
   dialog.showModal();
+  // No default focus in any add/edit dialog: showModal() natively
+  // focuses the first field (highlight + keyboard popup). Park focus
+  // on the dialog itself; the user taps the field they want.
+  dialog.tabIndex = -1;
+  dialog.focus({preventScroll: true});
   if (onOpen) onOpen(form);
 }
 
@@ -1895,12 +1931,7 @@ function txForm(existing) {
     setSharedMonth(targetMonth);
     persist(affected);
   }, (form) => {
-    // Don't autofocus the first field: showModal() focuses it natively,
-    // which highlights Type and pops the keyboard. Park focus on the
-    // dialog itself instead (add + edit share this form).
-    const dialog = $("#form-dialog");
-    dialog.tabIndex = -1;
-    dialog.focus({preventScroll: true});
+    // No-autofocus is handled centrally in openForm (dialog focused).
     const show = (name, visible) => {
       const el = form.querySelector(`[data-field="${name}"]`);
       if (el) el.hidden = !visible;
@@ -3040,6 +3071,105 @@ $("#conflict-overwrite").onclick = () => {
   saveToDrive(true).catch((err) => setStatus("Save failed: " + err.message));
 };
 $("#conflict-dismiss").onclick = hideConflict;
+
+
+/* ---------------- custom month picker ----------------
+   Same as v2: month fields are buttons (installMonthFields), so
+   the native iOS month picker — two-line clipped display, Reset
+   that blanks the value — can never appear. Clicking opens this
+   picker: year stepper + 12-month grid, "This month", Cancel/Done.
+   Committing sets the button value and fires change. No default
+   focus on any element when it opens. */
+const currentMonthKey = () => todayISO().slice(0, 7);
+const resolveMonthValue = (v) => isMonthKey(v) ? v : currentMonthKey();
+const monthKeyParts = (mk) => {
+  const [y, m] = resolveMonthValue(mk).split("-").map(Number);
+  return {year: y, month: m};
+};
+const makeMonthKey = (year, month) =>
+  year + "-" + String(month).padStart(2, "0");
+let monthPickerTarget = null;
+let monthPickerPending = null;
+let monthPickerYear = null;
+function ensureMonthPickerDialog() {
+  let dlg = $("#month-picker-dialog");
+  if (dlg) return dlg;
+  dlg = document.createElement("dialog");
+  dlg.id = "month-picker-dialog";
+  dlg.className = "month-picker";
+  dlg.setAttribute("aria-label", "Choose month");
+  dlg.innerHTML =
+    '<div class="month-picker-head">' +
+      '<button type="button" class="month-picker-year-btn" data-mp-year="-1" aria-label="Previous year">\u2039</button>' +
+      '<span class="month-picker-year" aria-live="polite"></span>' +
+      '<button type="button" class="month-picker-year-btn" data-mp-year="1" aria-label="Next year">\u203a</button>' +
+    '</div>' +
+    '<div class="month-picker-grid" role="group" aria-label="Months"></div>' +
+    '<div class="dialog-actions month-picker-actions">' +
+      '<button type="button" class="month-picker-this">This month</button>' +
+      '<span class="month-picker-spacer"></span>' +
+      '<button type="button" class="month-picker-cancel">Cancel</button>' +
+      '<button type="button" class="primary month-picker-done">Done</button>' +
+    '</div>';
+  document.body.appendChild(dlg);
+  dlg.querySelectorAll("[data-mp-year]").forEach((btn) => {
+    btn.onclick = () => {
+      monthPickerYear += Number(btn.dataset.mpYear);
+      renderMonthPickerGrid();
+    };
+  });
+  dlg.querySelector(".month-picker-this").onclick = () =>
+    commitMonthPicker(currentMonthKey());
+  dlg.querySelector(".month-picker-cancel").onclick = () => dlg.close();
+  dlg.querySelector(".month-picker-done").onclick = () =>
+    commitMonthPicker(monthPickerPending);
+  dlg.addEventListener("close", () => { monthPickerTarget = null; });
+  return dlg;
+}
+function renderMonthPickerGrid() {
+  const dlg = ensureMonthPickerDialog();
+  dlg.querySelector(".month-picker-year").textContent = monthPickerYear;
+  const grid = dlg.querySelector(".month-picker-grid");
+  const thisMk = currentMonthKey();
+  grid.innerHTML = MONTH_NAMES.map((name, i) => {
+    const mk = makeMonthKey(monthPickerYear, i + 1);
+    const cls = ["month-picker-month",
+      mk === monthPickerPending ? "selected" : "",
+      mk === thisMk ? "is-current" : ""].filter(Boolean).join(" ");
+    return `<button type="button" class="${cls}" data-mp-month="${mk}"` +
+      ` aria-pressed="${mk === monthPickerPending}">${name}</button>`;
+  }).join("");
+  grid.querySelectorAll("[data-mp-month]").forEach((btn) => {
+    btn.onclick = () => {
+      monthPickerPending = btn.dataset.mpMonth;
+      renderMonthPickerGrid();
+    };
+    btn.ondblclick = () => commitMonthPicker(btn.dataset.mpMonth);
+  });
+}
+function commitMonthPicker(mk) {
+  const target = monthPickerTarget;
+  const dlg = ensureMonthPickerDialog();
+  if (target && isMonthKey(mk)) {
+    target.value = mk;
+    target.dispatchEvent(new Event("change", {bubbles: true}));
+  }
+  dlg.close();
+}
+function openMonthPicker(field) {
+  monthPickerTarget = field;
+  monthPickerPending = resolveMonthValue(field.value);
+  monthPickerYear = monthKeyParts(monthPickerPending).year;
+  const dlg = ensureMonthPickerDialog();
+  renderMonthPickerGrid();
+  dlg.showModal();
+  dlg.tabIndex = -1;
+  dlg.focus({preventScroll: true});
+}
+for (const id of MONTH_FIELD_IDS) {
+  const field = $(id);
+  if (field) field.addEventListener("click", () => openMonthPicker(field));
+}
 
 /* ---------------- init ---------------- */
 

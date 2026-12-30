@@ -22,9 +22,13 @@ file per month to minimize data loading (schemaVersion 2, "monthly"):
   without any repair step.
 
 Startup downloads only the index + the current month. The Transactions
-tab has a month picker (custom themed picker in the new UI;
-"This month" resets to the current month — a month field is never
-blank) and loads that month on demand (cached in memory); Reports loads the selected month on demand. Adding, editing
+tab has a month picker (month fields are buttons showing e.g.
+"Dec 2026" in both UIs — never a native month input, so no iOS
+two-line display or blanking Reset; clicking opens the custom
+themed picker, "This month" resets to the current month, and a
+month value is never blank) and loads that month on demand (cached
+in memory); Reports loads the selected month on demand. Add/edit
+dialogs never autofocus a field. Adding, editing
 (including moving a transaction across months) or deleting saves only
 the affected month file(s) plus the index with refreshed aggregates.
 CSV import loads/saves only the months the CSV touches. Export JSON

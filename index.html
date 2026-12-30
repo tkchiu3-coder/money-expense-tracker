@@ -112,7 +112,7 @@
       <label>Month
         <button id="tx-month-prev-year" type="button" title="Previous year">«</button>
         <button id="tx-month-prev" type="button" title="Previous month">‹</button>
-        <input id="tx-month" type="month">
+        <button id="tx-month" type="button" class="month-field" aria-haspopup="dialog" title="Choose month"></button>
         <button id="tx-month-next" type="button" title="Next month">›</button>
         <button id="tx-month-next-year" type="button" title="Next year">»</button>
       </label>
@@ -134,7 +134,7 @@
       <label>Month
         <button id="account-month-prev-year" type="button" title="Previous year">«</button>
         <button id="account-month-prev" type="button" title="Previous month">‹</button>
-        <input id="account-month" type="month">
+        <button id="account-month" type="button" class="month-field" aria-haspopup="dialog" title="Choose month"></button>
         <button id="account-month-next" type="button" title="Next month">›</button>
         <button id="account-month-next-year" type="button" title="Next year">»</button>
       </label>
@@ -154,7 +154,7 @@
       <label>Month
         <button id="register-month-prev-year" type="button" title="Previous year">«</button>
         <button id="register-month-prev" type="button" title="Previous month">‹</button>
-        <input id="register-month" type="month">
+        <button id="register-month" type="button" class="month-field" aria-haspopup="dialog" title="Choose month"></button>
         <button id="register-month-next" type="button" title="Next month">›</button>
         <button id="register-month-next-year" type="button" title="Next year">»</button>
       </label>
@@ -168,7 +168,7 @@
       <label>Month
         <button id="report-month-prev-year" type="button" title="Previous year">«</button>
         <button id="report-month-prev" type="button" title="Previous month">‹</button>
-        <input id="report-month" type="month">
+        <button id="report-month" type="button" class="month-field" aria-haspopup="dialog" title="Choose month"></button>
         <button id="report-month-next" type="button" title="Next month">›</button>
         <button id="report-month-next-year" type="button" title="Next year">»</button>
       </label>
@@ -179,8 +179,8 @@
   <section id="tab-cashflow" class="tab">
     <div class="toolbar">
       <label>Account <select id="cf-account"><option value="">All Accounts</option></select></label>
-      <label>From <input id="cf-from" type="month"></label>
-      <label>To <input id="cf-to" type="month"></label>
+      <label>From <button id="cf-from" type="button" class="month-field" aria-haspopup="dialog" title="Choose month"></button></label>
+      <label>To <button id="cf-to" type="button" class="month-field" aria-haspopup="dialog" title="Choose month"></button></label>
       <button data-cf-preset="all" type="button">All</button>
       <button data-cf-preset="12" type="button">1Y</button>
       <button data-cf-preset="60" type="button">5Y</button>

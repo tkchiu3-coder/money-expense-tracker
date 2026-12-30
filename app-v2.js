@@ -336,6 +336,37 @@ function formatMonthLabel(mk) {
   return (MONTH_NAMES[m - 1] || mk) + " " + y;
 }
 
+/* Month fields are BUTTONS, never native month inputs: iOS renders
+   a readonly month input as two stacked lines ("December" / "2026")
+   clipped in the 48px field, and a tap can still invoke the native
+   picker (whose Reset blanks the value). The button shows one line
+   ("Dec 2026"); a value adapter keeps every existing .value read/
+   write and onchange handler working unchanged, and clicking opens
+   only the custom month picker. */
+const MONTH_FIELD_IDS = ["#tx-month", "#account-month", "#register-month",
+                         "#report-month", "#cf-from", "#cf-to"];
+function installMonthFields() {
+  for (const id of MONTH_FIELD_IDS) {
+    const el = document.querySelector(id);
+    if (!el || el.dataset.monthField) continue;
+    let val = monthKeyOf(todayISO());
+    Object.defineProperty(el, "value", {
+      configurable: true,
+      get: () => val,
+      set: (v) => {
+        val = isMonthKey(v) ? v : monthKeyOf(todayISO());
+        el.dataset.monthValue = val;
+        el.textContent = formatMonthLabel(val);
+        el.setAttribute("aria-label",
+          "Month: " + formatMonthLabel(val) + ". Choose month");
+      }
+    });
+    el.dataset.monthField = "1";
+    el.value = val;
+  }
+}
+installMonthFields();
+
 /* Cash Flow series from index aggregates only. Points: the Begin
    balance of `fromMk`, then each month's End balance through `toMk`
    (gap months carry forward). All-accounts values are base currency
@@ -2254,6 +2285,11 @@ function openForm(title, fields, onSubmit, onOpen) {
   };
   $("#form-cancel").onclick = () => dialog.close();
   dialog.showModal();
+  // No default focus in any add/edit dialog: showModal() natively
+  // focuses the first field (highlight + keyboard popup). Park focus
+  // on the dialog itself; the user taps the field they want.
+  dialog.tabIndex = -1;
+  dialog.focus({preventScroll: true});
   if (onOpen) onOpen(form);
 }
 
@@ -2350,12 +2386,7 @@ function txForm(existing) {
     setSharedMonth(targetMonth);
     persist(affected);
   }, (form) => {
-    // Don't autofocus the first field: showModal() focuses it natively,
-    // which highlights Type and pops the keyboard. Park focus on the
-    // dialog itself instead (add + edit share this form).
-    const dialog = $("#form-dialog");
-    dialog.tabIndex = -1;
-    dialog.focus({preventScroll: true});
+    // No-autofocus is handled centrally in openForm (dialog focused).
     const show = (name, visible) => {
       const el = form.querySelector(`[data-field="${name}"]`);
       if (el) el.hidden = !visible;
@@ -3650,13 +3681,14 @@ $("#conflict-dismiss").onclick = hideConflict;
 /* ---------------- custom month picker ----------------
    The native month picker (iOS especially) offers Reset, which
    blanks the field, and its label/behaviour cannot be changed.
-   Month inputs are therefore readonly and open this themed picker
-   instead: year stepper + 12-month grid, "This month" resets to
-   the current month, Cancel/Done. Committing sets the input value
+   Month fields are therefore buttons (see installMonthFields)
+   opening this themed picker instead: year stepper + 12-month
+   grid, "This month" resets to the current month, Cancel/Done.
+   Committing sets the button value
    and fires change, so shared-month sync, shift buttons and the
    Cash Flow range handlers all run exactly as before. A month
-   input can never be blank: an empty/invalid value falls back to
-   the current month in every change handler. */
+   value can never be blank: the adapter and every change handler
+   fall back to the current month. */
 /* month-picker:start (pure helpers, unit-tested under node) */
 const currentMonthKey = () => todayISO().slice(0, 7);
 const resolveMonthValue = (v) =>
@@ -3671,7 +3703,7 @@ const makeMonthKey = (year, month) =>
   year + "-" + String(month).padStart(2, "0");
 /* month-picker:end */
 
-let monthPickerTarget = null;   // input being edited
+let monthPickerTarget = null;   // month button being edited
 let monthPickerPending = null;  // "YYYY-MM" highlighted in the grid
 let monthPickerYear = null;     // year shown in the grid
 
@@ -3707,10 +3739,7 @@ function ensureMonthPickerDialog() {
   dlg.querySelector(".month-picker-cancel").onclick = () => dlg.close();
   dlg.querySelector(".month-picker-done").onclick = () =>
     commitMonthPicker(monthPickerPending);
-  dlg.addEventListener("close", () => {
-    if (monthPickerTarget) monthPickerTarget.focus({preventScroll: true});
-    monthPickerTarget = null;
-  });
+  dlg.addEventListener("close", () => { monthPickerTarget = null; });
   return dlg;
 }
 
@@ -3731,8 +3760,6 @@ function renderMonthPickerGrid() {
     btn.onclick = () => {
       monthPickerPending = btn.dataset.mpMonth;
       renderMonthPickerGrid();
-      const sel = grid.querySelector(".month-picker-month.selected");
-      if (sel) sel.focus({preventScroll: true});
     };
     btn.ondblclick = () => commitMonthPicker(btn.dataset.mpMonth);
   });
@@ -3748,36 +3775,26 @@ function commitMonthPicker(mk) {
   dlg.close();
 }
 
-function openMonthPicker(input) {
-  monthPickerTarget = input;
-  monthPickerPending = resolveMonthValue(input.value);
+function openMonthPicker(field) {
+  monthPickerTarget = field;
+  monthPickerPending = resolveMonthValue(field.value);
   monthPickerYear = monthKeyParts(monthPickerPending).year;
   const dlg = ensureMonthPickerDialog();
   renderMonthPickerGrid();
   dlg.showModal();
-  const sel = dlg.querySelector(".month-picker-month.selected");
-  if (sel) sel.focus({preventScroll: true});
+  // No default focus on any month button either.
+  dlg.tabIndex = -1;
+  dlg.focus({preventScroll: true});
 }
 
-/* Wire every month input (shared month + Cash Flow From/To) to the
-   custom picker. Readonly stops the native picker (and its Reset)
-   from opening; value stays "YYYY-MM" for all existing code. */
-for (const id of ["#tx-month", "#account-month", "#register-month",
-                  "#report-month", "#cf-from", "#cf-to"]) {
-  const input = $(id);
-  if (!input) continue;
-  input.readOnly = true;
-  input.classList.add("month-picker-input");
-  input.setAttribute("aria-haspopup", "dialog");
-  input.title = "Choose month";
-  if (!isMonthKey(input.value)) input.value = currentMonthKey();
-  input.addEventListener("click", () => openMonthPicker(input));
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      openMonthPicker(input);
-    }
-  });
+/* Wire every month BUTTON (shared month + Cash Flow From/To) to the
+   custom picker. There is no native month input anywhere, so the
+   iOS picker (and its blanking Reset) can never appear; the button
+   label is one line ("Dec 2026") via installMonthFields. */
+for (const id of MONTH_FIELD_IDS) {
+  const field = $(id);
+  if (!field) continue;
+  field.addEventListener("click", () => openMonthPicker(field));
 }
 
 /* ---------------- init ---------------- */
