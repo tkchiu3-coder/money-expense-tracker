@@ -287,3 +287,11 @@ button:disabled { opacity: .45; cursor: default; }
 #accounts-archived-toggle .switch { flex: none; }
 #add-account-btn { margin-left: auto; flex: none; white-space: nowrap;
   padding: .5rem .7rem; }
+
+/* All primary Add buttons share the same right-edge position
+   (container far right) across views: Add transaction and
+   Add account above, plus Budgets / Forecast / Settings here.
+   Their toolbars span the full content width, so margin-left:auto
+   puts each button's right edge at the same place. */
+#add-budget-btn, #add-recurring-btn, #add-rate-btn {
+  margin-left: auto; flex: none; white-space: nowrap; }
