@@ -1137,7 +1137,7 @@ function overviewAccountsHtml() {
   let html = `<div class="row overview-accounts-head"><div class="grow">
     <div class="title">Accounts</div></div>
     <label class="switch-label"
-      title="Protected mode: accounts cannot be edited or deleted here">
+      title="Protected mode: click an account to open its register; turn off to edit, delete or reorder">
       <span>Protected</span>
       <span class="switch"><input id="overview-protected" type="checkbox"
         ${overviewProtected ? "checked" : ""}>
@@ -1205,9 +1205,11 @@ function renderOverview() {
 /* Item rows: click/tap = edit (or open-register in Accounts),
    swipe/drag left = delete. No Edit/Delete buttons. */
 /* Overview protected mode: ON by default on load and whenever the
-   Overview tab is entered; while on, Overview account rows cannot
-   be edited (click) or deleted (swipe). Archived expand/collapse
-   still works. Accounts/Register behavior is unaffected. */
+   Overview tab is entered; while on, clicking an Overview account
+   row opens its Account Register (same as Accounts) instead of
+   editing, and swipe/keyboard delete is blocked. Turn it off to
+   edit (click), delete (swipe) or drag-reorder. Archived
+   expand/collapse still works in both states. */
 let overviewProtected = true;
 /* Accounts view: Z-prefixed (archived) accounts hidden until toggled on. */
 let accountsShowArchived = false;
@@ -1230,7 +1232,7 @@ function accountRow(a) {
     a.dueDay ? "due day " + a.dueDay : "",
     a.lastReconciledDate ? "reconciled " + a.lastReconciledDate : ""
   ].filter(Boolean).join(" · ");
-  return swipeWrap(`<div class="row swipe-inner">
+  return swipeWrap(`<div class="row swipe-inner${overviewProtected ? " register-link" : ""}"${overviewProtected ? ' title="Open account register"' : ""}>
     <div class="grow"><div class="title">${esc(a.name)}</div>
       <div class="meta">${esc(extra)}</div></div>
     <div class="amount ${a.balanceCents < 0 ? "neg" : ""}">
@@ -1238,8 +1240,8 @@ function accountRow(a) {
       ${base !== null && a.currency !== state.baseCurrency
         ? `<div class="meta">≈ ${fmt(base)}</div>` : ""}
     </div>
-  </div>`, "edit-account", "delete-account", a.id, a.name, false,
-    overviewProtected);
+  </div>`, overviewProtected ? "open-register" : "edit-account",
+    "delete-account", a.id, a.name, false, overviewProtected);
 }
 
 /* Accounts tab row for a selected month: Begin (opening + earlier
