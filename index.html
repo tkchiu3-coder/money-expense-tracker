@@ -163,11 +163,9 @@
   </section>
 
   <section id="tab-register" class="tab">
-    <div class="toolbar register-head">
-      <button id="register-back" type="button">‹ Accounts</button>
-      <h2 class="register-title">Account Register</h2>
-      <label>Account <select id="register-account"></select></label>
-    </div>
+    <!-- Same pattern as Transactions/Accounts: month row on top,
+         then the Begin/End summary, then controls with
+         + Add transaction right-aligned at the container edge. -->
     <div class="toolbar tx-row register-month-row">
       <label aria-label="Month">
         <button id="register-month-prev-year" type="button" title="Previous year">«</button>
@@ -178,6 +176,12 @@
       </label>
     </div>
     <div id="register-summary"></div>
+    <div class="toolbar register-head">
+      <button id="register-back" type="button">‹ Accounts</button>
+      <h2 class="register-title">Account Register</h2>
+      <label>Account <select id="register-account"></select></label>
+      <button id="register-add-tx-btn" type="button" class="primary">+ Add transaction</button>
+    </div>
     <div id="register-list"></div>
   </section>
 

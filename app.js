@@ -2128,9 +2128,14 @@ const accountOptions = (selected) => orderedAccounts().map((a) =>
   ({value: a.id, label: a.name + " (" + a.currency + ")"}));
 const currencyOptions = () => CURRENCIES.slice();
 
-function txForm(existing) {
+function txForm(existing, prefillAccountId) {
+  // Register's Add passes its account so the form starts on it
+  // (currency follows the account); date stays today, same as
+  // Transactions Add. Saving sets the shared month to the
+  // transaction's month and re-renders, staying in Register.
   const t = existing || {kind: "expense", date: todayISO(), category: "Other",
-    accountId: state.accounts[0] && state.accounts[0].id};
+    accountId: (accountById(prefillAccountId) && prefillAccountId) ||
+      (state.accounts[0] && state.accounts[0].id)};
   const acc = accountById(t.accountId) || state.accounts[0];
   const enteredCurrency = t.currency || (acc && acc.currency) ||
     state.baseCurrency;
@@ -3437,6 +3442,7 @@ if (window.matchMedia) {
     });
 }
 $("#add-tx-btn").onclick = () => txForm(null);
+$("#register-add-tx-btn").onclick = () => txForm(null, registerAccountId);
 $("#add-account-btn").onclick = () => accountForm(null);
 $("#add-recurring-btn").onclick = () => recurringForm(null);
 $("#add-rate-btn").onclick = () => rateForm();
