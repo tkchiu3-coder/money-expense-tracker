@@ -1,6 +1,6 @@
 "use strict";
 /* Build marker: must match window.__metBuild in index.html. */
-const MET_BUILD = "2026-12-31.2";
+const MET_BUILD = "2026-12-31.3";
 window.__metAppBuild = MET_BUILD;
 /* Self-heal index/JS version skew (one cached, one fresh — the
    usual reason force reload "didn't take"): reload once with a
@@ -2228,7 +2228,7 @@ function renderTransactions() {
     </div>`;
     const chipsHtml = `<div class="v2-chips" role="group" aria-label="Filter by type">
       ${[["all", "All"], ["income", "Income"], ["expense", "Expenses"]]
-        .map(([value, label]) => `<button class="v2-chip${
+        .map(([value, label]) => `<button type="button" class="v2-chip${
           v2KindFilter === value ? " active" : ""}" type="button"
           data-v2-chip="${value}"
           aria-pressed="${v2KindFilter === value}">${label}</button>`)
@@ -3046,6 +3046,9 @@ function wireCategoryCombos(form, dialog) {
     let items = [];
     let active = -1;
     let suppressOpen = false; // choose() refocus/dispatch must not reopen
+    let panelPointer = false; // mouse down in panel (incl. its
+    // scrollbar, Windows) must not blur-close the list
+    let lastChooseAt = 0;
     const isOpen = () => !panel.hidden;
     const renderItems = () => {
       const current = input.value.trim();
@@ -3115,6 +3118,7 @@ function wireCategoryCombos(form, dialog) {
       input.dispatchEvent(new Event("change", {bubbles: true}));
       input.focus({preventScroll: true});
       suppressOpen = false;
+      lastChooseAt = Date.now();
       close();
     };
     const setActive = (i) => {
@@ -3132,7 +3136,13 @@ function wireCategoryCombos(form, dialog) {
       }
     };
     input.addEventListener("focus", () => { if (!suppressOpen) open(false); });
-    input.addEventListener("click", () => { if (!isOpen()) open(false); });
+    input.addEventListener("click", () => {
+      // The combo sits inside a <label>: a click on a panel item
+      // can forward a synthetic click to this input, which must
+      // not reopen the list choose() just closed.
+      if (Date.now() - lastChooseAt < 400) return;
+      if (!isOpen()) open(false);
+    });
     input.addEventListener("input", () => {
       if (input.dataset.categoryId &&
           categoryNameById(Number(input.dataset.categoryId)) !==
@@ -3149,9 +3159,33 @@ function wireCategoryCombos(form, dialog) {
     panel.addEventListener("pointerdown", (e) => {
       // Keep focus in the input (no blur/scroll jump); selection
       // happens on click so touch scrolling the list still works.
+      // Any panel pointerdown (item, empty area, or the Windows
+      // scrollbar) flags panelPointer so the resulting blur does
+      // not focusout-close the list mid-click/drag.
+      panelPointer = true;
       if (e.target.closest(".cat-combo-item")) e.preventDefault();
     });
+    const endPanelPointer = () => {
+      if (!panelPointer) return;
+      panelPointer = false;
+      // Scrollbar/empty-area clicks blurred the input; restore
+      // focus (without reopening/re-rendering) so typing and
+      // keyboard selection keep working.
+      if (isOpen() && document.activeElement !== input) {
+        suppressOpen = true;
+        input.focus({preventScroll: true});
+        suppressOpen = false;
+      }
+    };
+    document.addEventListener("pointerup", endPanelPointer);
+    document.addEventListener("pointercancel", endPanelPointer);
     panel.addEventListener("click", (e) => {
+      // preventDefault stops the wrapping <label> forwarding a
+      // synthetic click to the input; stopPropagation keeps the
+      // click from ever reaching dialog/global handlers. Selecting
+      // must only close the panel, never submit/close the dialog.
+      e.preventDefault();
+      e.stopPropagation();
       const el = e.target.closest(".cat-combo-item");
       if (el) choose(Number(el.dataset.index));
     });
@@ -3169,6 +3203,7 @@ function wireCategoryCombos(form, dialog) {
       }
     });
     combo.addEventListener("focusout", (e) => {
+      if (panelPointer) return;
       if (!combo.contains(e.relatedTarget)) close();
     });
     const onDocPointer = (e) => {
@@ -3182,6 +3217,8 @@ function wireCategoryCombos(form, dialog) {
     dialog.addEventListener("cancel", onCancel);
     dialog.addEventListener("close", () => {
       close();
+      document.removeEventListener("pointerup", endPanelPointer);
+      document.removeEventListener("pointercancel", endPanelPointer);
       document.removeEventListener("pointerdown", onDocPointer, true);
       dialog.removeEventListener("cancel", onCancel);
     }, {once: true});
