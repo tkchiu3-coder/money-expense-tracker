@@ -1,6 +1,6 @@
 "use strict";
 /* Build marker: must match window.__metBuild in index.html. */
-const MET_BUILD = "2026-12-31.5";
+const MET_BUILD = "2026-12-31.6";
 window.__metAppBuild = MET_BUILD;
 /* Self-heal index/JS version skew (one cached, one fresh — the
    usual reason force reload "didn't take"): reload once with a
@@ -41,7 +41,7 @@ const APP_ID = CONFIG.APP_ID || "money-expense-tracker";
 const APP_NAME = CONFIG.APP_NAME || "Money Expense Tracker";
 const DRIVE_FOLDER_NAME = CONFIG.DRIVE_FOLDER_NAME || APP_NAME;
 const FILE_PREFIX = CONFIG.FILE_PREFIX || APP_ID;
-const DATA_FILE_NAME = DATA_FILE_NAME ||
+const DATA_FILE_NAME = CONFIG.DATA_FILE_NAME ||
   FILE_PREFIX + "-data.json";
 const DEMO = !CONFIG.GOOGLE_CLIENT_ID;
 const LS_DATA = "met-demo-data";
@@ -966,10 +966,23 @@ async function driveFetch(url, options = {}, retry = true) {
     startRedirectAuth();
     throw new Error("Sign-in expired, redirecting…");
   }
-  const resp = await fetch(url, {
-    ...options,
-    headers: {...(options.headers || {}), Authorization: "Bearer " + accessToken}
-  });
+  const {timeoutMs = 45000, ...fetchOptions} = options;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let resp;
+  try {
+    resp = await fetch(url, {
+      ...fetchOptions,
+      signal: controller.signal,
+      headers: {...(options.headers || {}),
+        Authorization: "Bearer " + accessToken}
+    });
+  } catch (e) {
+    if (e && e.name === "AbortError")
+      throw new Error("Drive request timed out after " +
+        Math.max(1, Math.round(timeoutMs / 1000)) + "s");
+    throw e;
+  } finally { clearTimeout(timer); }
   if (resp.status === 401 && retry) {
     accessToken = null; tokenExpiry = 0;
     try { sessionStorage.removeItem(SS_TOKEN); } catch (e) { /* ignore */ }
@@ -1017,7 +1030,8 @@ const FOLDER_MIME = "application/vnd.google-apps.folder";
 async function searchDriveFiles(query) {
   const resp = await driveFetch(DRIVE_API + "/files?q=" +
     encodeURIComponent(query) +
-    "&fields=files(id,name,modifiedTime,version,parents,appProperties)");
+    "&fields=files(id,name,modifiedTime,version,parents,appProperties)",
+    {timeoutMs: 12000});
   const data = await resp.json();
   return data.files || [];
 }
@@ -1025,7 +1039,7 @@ async function ensureDriveFolder() {
   if (driveFolderId) return driveFolderId;
   if (state && state.driveFolderId) {
     try {
-      const meta = await fetchMeta(state.driveFolderId);
+      const meta = await fetchMeta(state.driveFolderId, 12000);
       if (meta && meta.id) { driveFolderId = meta.id; return driveFolderId; }
     } catch (e) { /* stale id: fall through to search/create */ }
   }
@@ -1044,7 +1058,7 @@ async function ensureDriveFolder() {
   } catch (e) { /* search failed: try create below */ }
   if (!folder) {
     const resp = await driveFetch(DRIVE_API + "/files?fields=id,name", {
-      method: "POST",
+      method: "POST", timeoutMs: 12000,
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({name: DRIVE_FOLDER_NAME, mimeType: FOLDER_MIME,
         appProperties: {appId: APP_ID}})});
@@ -1054,7 +1068,7 @@ async function ensureDriveFolder() {
     // Adopt a same-named folder: tag it so future loads find it by id.
     try {
       await driveFetch(DRIVE_API + "/files/" + folder.id, {
-        method: "PATCH",
+        method: "PATCH", timeoutMs: 12000,
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({appProperties: {appId: APP_ID}})});
     } catch (e) { /* tagging is best-effort */ }
@@ -1065,7 +1079,7 @@ async function ensureDriveFolder() {
 /* Move one file into the app folder (idempotent: already there =
    skipped). Returns "moved" | "skipped" | "failed". */
 async function moveFileToFolder(fileId) {
-  const meta = await fetchMeta(fileId);
+  const meta = await fetchMeta(fileId, 15000);
   const parents = meta.parents || [];
   if (parents.includes(driveFolderId)) return "skipped";
   const params = new URLSearchParams({
@@ -1074,7 +1088,7 @@ async function moveFileToFolder(fileId) {
   if (parents.length) params.set("removeParents", parents.join(","));
   const resp = await driveFetch(
     DRIVE_API + "/files/" + fileId + "?" + params, {
-      method: "PATCH",
+      method: "PATCH", timeoutMs: 15000,
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({appProperties: {appId: APP_ID}})});
   const moved = await resp.json();
@@ -1194,10 +1208,11 @@ async function completeMeta(meta) {
   return meta;
 }
 
-async function fetchMeta(fileId) {
+async function fetchMeta(fileId, timeoutMs) {
   const resp = await driveFetch(
     DRIVE_API + "/files/" + fileId +
-      "?fields=id,modifiedTime,version,parents,appProperties");
+      "?fields=id,modifiedTime,version,parents,appProperties",
+    timeoutMs ? {timeoutMs} : {});
   return resp.json();
 }
 
@@ -1576,11 +1591,13 @@ function persist(months = []) {
 }
 
 async function loadFromDrive() {
+  window.__metBooted = true;
   setStatus("Loading from Drive…");
   monthCache = new Map();
   monthLoading = new Map();
   dirtyMonths = new Set();
   indexDirty = false;
+  setStatus("Loading from Drive: finding index…");
   const file = await findDataFile();
   if (!file) {
     setStatus("First sign-in: creating " + DATA_FILE_NAME + " in Drive…");
@@ -1594,6 +1611,7 @@ async function loadFromDrive() {
   } else {
     driveFileId = file.id;
     driveMeta = file;
+    setStatus("Loading from Drive: downloading index…");
     const raw = await downloadJsonFile(file.id);
     if (isMonthlyIndex(raw)) {
       state = normalizeIndex(raw);
@@ -1633,11 +1651,17 @@ async function loadFromDrive() {
   hideConflict();
   // Startup loads only the index + current month.
   txMonth = monthKeyOf(todayISO());
+  setStatus("Loading from Drive: current month…");
   try { await loadMonth(txMonth); } catch (e) { /* error shown in tab */ }
   setStatus("Loaded from Drive " + new Date().toLocaleTimeString());
   showApp();
   if (!state.categoryMigrationDone) {
-    await runCategoryMigration();
+    setStatus("Updating categories to IDs…");
+    try { await runCategoryMigration(); }
+    catch (e) {
+      setStatus("Category update paused (" + e.message +
+        ") — it resumes next time you open the app.");
+    }
   }
   // Remove built-in starter categories seeded by older builds that
   // the source data never used (e.g. "Card payment"); used ones stay.
@@ -1647,7 +1671,14 @@ async function loadFromDrive() {
     renderAll();
     try { await saveToDrive(); } catch (e) { /* retried on next save */ }
   }
-  await runFolderMigration();
+  try { await runFolderMigration(); }
+  catch (e) {
+    // Folder organisation must never block the app: data is already
+    // loaded and usable from root; retry the move next open.
+    setStatus("Drive folder move paused (" + e.message +
+      ") — data loaded normally; it retries next open.");
+    renderAll();
+  }
   ensureCurrentAndNextMonthFiles();
 }
 
@@ -5418,6 +5449,7 @@ for (const id of MONTH_FIELD_IDS) {
 /* ---------------- init ---------------- */
 
 (async function init() {
+  window.__metBooted = true;
   // Biometric lock first: no data renders and no Google redirect
   // happens until Face ID / Touch ID unlock (bio-lock.js).
   if (window.MetBioLock) await MetBioLock.gate();

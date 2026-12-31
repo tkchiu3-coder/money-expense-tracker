@@ -57,7 +57,7 @@
   /* Build marker: must match MET_BUILD in app.js/app-v2.js. If a
      cached index.html and fresh JS (or vice versa) ever mix, the
      app detects the mismatch and force-reloads itself once. */
-  window.__metBuild = "2026-12-31.5";
+  window.__metBuild = "2026-12-31.6";
   /* Cache-bust resolution: an explicit ?_r= wins and is remembered
      (localStorage) so later loads keep using the fresh asset URLs
      even when the param is gone — notably the OAuth return, whose
@@ -369,6 +369,26 @@ document.write('<script src="bio-lock.js' + window.__metAssetQuery + '"><\/scrip
 document.write('<script src="' +
   (window.__metUi === "new" ? "app-v2.js" : "app.js") +
   window.__metAssetQuery + '"><\/script>');
+</script>
+<script>
+/* Boot watchdog: if the app script fails to start (bad deploy,
+   syntax error), do not sit on "Loading…" forever. After 20s with
+   no boot and no biometric overlay waiting for the user, show the
+   sign-in card with a retry. */
+setTimeout(function () {
+  if (window.__metBooted) return;
+  if (document.documentElement.classList.contains("bio-locked")) return;
+  var status = document.getElementById("sync-status");
+  if (status && !/^Loading/.test(status.textContent || "")) return;
+  if (status) status.textContent = "App failed to start";
+  var card = document.getElementById("signin-screen");
+  if (card) card.hidden = false;
+  var err = document.getElementById("signin-error");
+  if (err) err.textContent = "The app did not finish loading. " +
+    "Tap Sign in with Google to retry, or force reload.";
+  var btn = document.getElementById("signin-btn");
+  if (btn) btn.onclick = function () { location.reload(); };
+}, 20000);
 </script>
 </body>
 </html>
