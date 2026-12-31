@@ -131,6 +131,8 @@ negative when money is owed (derived: opening balance + sum of
   (indigo gradient donut + $) for iOS/Android home-screen shortcuts.
   An existing home-screen shortcut must be deleted and re-added to
   pick up a new icon.
+- `scripts/smoke-test.mjs` — pre-push runtime smoke test (see
+  Release procedure); no dependencies, `node scripts/smoke-test.mjs`
 - No seed/personal data file: this repo is public, so account names,
   balances and transactions must never be committed here. `.gitignore`
   blocks `seed.js` and data JSON as a safeguard.
@@ -168,6 +170,39 @@ negative when money is owed (derived: opening balance + sum of
 3. The app will be at
    `https://tkchiu3-coder.github.io/money-expense-tracker/`
    (origin `https://tkchiu3-coder.github.io`, matching step 4 above).
+
+## Release procedure (every push)
+
+Version control: this repo's `main` branch, one commit per change,
+GitHub Pages deploys `main`. Every shipped build is also tagged
+`build-<build>` (e.g. `build-2026-12-31.6`) so any build can be
+found and restored exactly. Data lives in Google Drive, separate
+from code, so a code rollback never touches data.
+
+1. Bump the build marker (`YYYY-MM-DD.N`) in **all three** places:
+   `window.__metBuild` in `index.html`, `MET_BUILD` in `app.js`
+   and in `app-v2.js`. (Docs/scripts-only pushes that change no app
+   file do not need a bump.)
+2. Syntax check: `node --check app.js && node --check app-v2.js &&
+   node --check bio-lock.js && node --check config.js`.
+3. **Runtime smoke test (mandatory):**
+   `node scripts/smoke-test.mjs`. It evaluates the scripts
+   top-level with browser stubs and fails on load-time errors
+   (e.g. the TDZ `const X = X || ...` that killed build
+   2026-12-31.5, which `node --check` cannot catch), and asserts
+   the build markers agree and config identity is present.
+   Do not push on a failure.
+4. Scan the publishable tree for private data/secrets, compare
+   remote blob SHAs, then push to `main`.
+5. Tag the pushed commit: `build-<build>` (annotated or
+   lightweight), e.g. `build-2026-12-31.6`.
+6. Verify live: fetch the Pages site after deploy lag and confirm
+   the served build marker is the new build; in the app it shows
+   under Settings → Interface.
+
+Rollback: revert the bad commit (or check out the last good
+`build-*` tag's files) and push to `main` with a new build marker;
+Pages redeploys and Drive data is untouched.
 
 ## Biometric lock (optional, per device)
 
