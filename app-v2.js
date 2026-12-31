@@ -1,6 +1,6 @@
 "use strict";
 /* Build marker: must match window.__metBuild in index.html. */
-const MET_BUILD = "2026-12-31.1";
+const MET_BUILD = "2026-12-31.2";
 window.__metAppBuild = MET_BUILD;
 /* Self-heal index/JS version skew (one cached, one fresh — the
    usual reason force reload "didn't take"): reload once with a
@@ -21,7 +21,7 @@ window.__metAppBuild = MET_BUILD;
 })();
 
 /* Money Expense Tracker — static GitHub Pages app, Google Drive JSON store.
-   Storage (schemaVersion 2, "monthly"): money-expense-tracker-data.json is
+   Storage (schemaVersion 3, "monthly"; v2 dual-read): money-expense-tracker-data.json is
    an index (accounts, rates, budgets, recurring, nextTransactionId, and
    per-month aggregates); transactions live in one file per month,
    money-expense-tracker-YYYY-MM.json, loaded on demand so startup only
@@ -45,7 +45,7 @@ const SS_TOKEN = "met-access-token";
 const EMPTY_DATA = {baseCurrency: "HKD", accounts: [], transactions: [],
   exchangeRates: [], budgets: [], recurring: [], categories: []};
 
-let state = null;          // the index object (schemaVersion 2, see below)
+let state = null;          // the index object (schemaVersion 3, see below)
 let monthCache = new Map(); // "YYYY-MM" -> {transactions, fileId, meta}
 let monthLoading = new Map(); // "YYYY-MM" -> Promise (dedupe loads)
 let txMonth = null;        // month shown in the Transactions tab
@@ -177,27 +177,213 @@ function mergeCategories(...lists) {
     return a.localeCompare(b);
   });
 }
+
+/* Category IDs (schemaVersion 3, 2026-12-31): categories are
+   {id, name} in the index; transactions/budgets/recurring store
+   categoryId only, and month aggregates key categoryExpense/
+   categoryTxCounts by id. Names stay hierarchical ("Food:Lunch")
+   for parent rollup. Legacy name strings are dual-read until the
+   one-time in-app migration rewrites every month file. */
+const cleanCategoryName = (raw) => String(raw ?? "").trim()
+  .split(":").map((x) => x.trim()).filter(Boolean).join(":");
+const compareCategoryNames = (a, b) => {
+  if (b.startsWith(a + ":")) return -1;
+  if (a.startsWith(b + ":")) return 1;
+  return a.localeCompare(b);
+};
+const sortCategoryList = (list) =>
+  [...list].sort((x, y) => compareCategoryNames(x.name, y.name));
+function findCategoryByNameIn(holder, name) {
+  const clean = cleanCategoryName(name).toLowerCase();
+  return (holder.categories || []).find(
+    (c) => c.name.toLowerCase() === clean) || null;
+}
+function categoryNameByIdIn(holder, id) {
+  const c = (holder.categories || []).find((x) => x.id === Number(id));
+  return c ? c.name : null;
+}
+/* Ensure a category (and its hierarchical parents) exists in
+   holder {categories, nextCategoryId}; returns its stable id.
+   Case-insensitive match keeps the existing name/id. */
+function ensureCategoryIn(holder, rawName) {
+  if (!Array.isArray(holder.categories)) holder.categories = [];
+  if (!holder.nextCategoryId) holder.nextCategoryId =
+    holder.categories.reduce((m, c) => Math.max(m, c.id || 0), 0) + 1;
+  const clean = cleanCategoryName(rawName) || "Other";
+  const parts = clean.split(":");
+  let found = null;
+  for (let i = 1; i <= parts.length; i++) {
+    const name = parts.slice(0, i).join(":");
+    found = findCategoryByNameIn(holder, name);
+    if (!found) {
+      found = {id: holder.nextCategoryId++, name};
+      holder.categories.push(found);
+    }
+  }
+  return found.id;
+}
+/* Register an externally-supplied id (import/migration) so display
+   never loses it; placeholder name until renamed in Settings. */
+function ensureCategoryIdIn(holder, id) {
+  const num = Number(id);
+  if (!Number.isFinite(num)) return ensureCategoryIn(holder, "Other");
+  if (!Array.isArray(holder.categories)) holder.categories = [];
+  let found = holder.categories.find((c) => c.id === num);
+  if (!found) {
+    found = {id: num, name: "Category " + num};
+    holder.categories.push(found);
+  }
+  holder.nextCategoryId = Math.max(holder.nextCategoryId || 1, num + 1);
+  return num;
+}
+/* Normalize a raw category list (legacy strings or {id,name}) into
+   holder, deduping case-insensitively and adding parents. Existing
+   ids are preserved; new names get fresh ids in list order. */
+function normalizeCategoriesIn(holder, rawList, rawNext) {
+  holder.categories = [];
+  holder.nextCategoryId = 1;
+  for (const raw of rawList || []) {
+    if (raw && typeof raw === "object") {
+      const name = cleanCategoryName(raw.name);
+      if (!name) continue;
+      const existing = findCategoryByNameIn(holder, name);
+      if (existing) continue;
+      const id = Number(raw.id);
+      if (Number.isFinite(id) && id > 0 &&
+          !holder.categories.some((c) => c.id === id)) {
+        // Parents first so hierarchy is complete.
+        const parts = name.split(":");
+        for (let i = 1; i < parts.length; i++)
+          ensureCategoryIn(holder, parts.slice(0, i).join(":"));
+        holder.categories.push({id, name});
+        holder.nextCategoryId = Math.max(holder.nextCategoryId, id + 1);
+      } else ensureCategoryIn(holder, name);
+    } else if (cleanCategoryName(raw)) ensureCategoryIn(holder, raw);
+  }
+  if (rawNext) holder.nextCategoryId =
+    Math.max(holder.nextCategoryId, Number(rawNext) || 1);
+  return holder;
+}
+/* Rename plan: new list with the category (and, for a parent, every
+   descendant's prefix) renamed; ids unchanged. Returns null on a
+   case-insensitive duplicate or empty name. */
+function renameCategoryInList(categories, id, rawNewName) {
+  const target = (categories || []).find((c) => c.id === Number(id));
+  const newName = cleanCategoryName(rawNewName);
+  if (!target || !newName) return null;
+  const renamed = categories.map((c) => {
+    if (c.id === target.id) return {...c, name: newName};
+    if (c.name.startsWith(target.name + ":"))
+      return {...c, name: newName + c.name.slice(target.name.length)};
+    return {...c};
+  });
+  const seen = new Set();
+  for (const c of renamed) {
+    const k = c.name.toLowerCase();
+    if (seen.has(k)) return null;
+    seen.add(k);
+  }
+  return renamed;
+}
+/* Merge plan: mapping {fromId: toId} for the source and any
+   descendant whose target-prefixed name already exists; renames
+   {id: newName} for descendants that simply move under the target
+   (ids unchanged); removeIds are the mapped categories. */
+function mergeCategoryPlan(categories, fromId, toId) {
+  const from = (categories || []).find((c) => c.id === Number(fromId));
+  const to = (categories || []).find((c) => c.id === Number(toId));
+  if (!from || !to || from.id === to.id) return null;
+  if (to.name.startsWith(from.name + ":")) return null; // into own child
+  const mapping = {[from.id]: to.id};
+  const renames = {};
+  for (const c of categories) {
+    if (!c.name.startsWith(from.name + ":")) continue;
+    const moved = to.name + c.name.slice(from.name.length);
+    const existing = categories.find((x) =>
+      x.id !== c.id && x.name.toLowerCase() === moved.toLowerCase());
+    if (existing) mapping[c.id] = existing.id;
+    else renames[c.id] = moved;
+  }
+  return {mapping, renames, removeIds: Object.keys(mapping).map(Number)};
+}
+/* Resolve a record's category id (dual-read). create=true registers
+   a legacy name / unknown id in holder. */
+function recordCategoryIdIn(holder, rec, create) {
+  if (!rec) return create ? ensureCategoryIn(holder, "Other") : null;
+  if (rec.categoryId != null && rec.categoryId !== "") {
+    return create ? ensureCategoryIdIn(holder, rec.categoryId)
+      : Number(rec.categoryId);
+  }
+  const name = cleanCategoryName(rec.category) || "Other";
+  if (create) return ensureCategoryIn(holder, name);
+  const found = findCategoryByNameIn(holder, name);
+  return found ? found.id : null;
+}
+function recordCategoryNameIn(holder, rec) {
+  if (!rec) return "Other";
+  if (rec.categoryId != null && rec.categoryId !== "") {
+    return categoryNameByIdIn(holder, rec.categoryId) ||
+      cleanCategoryName(rec.category) || "Other";
+  }
+  return cleanCategoryName(rec.category) || "Other";
+}
+/* Aggregate keys are category ids (schema 3) or legacy names. */
+function categoryKeyNameIn(holder, key) {
+  if (/^\d+$/.test(String(key))) {
+    return categoryNameByIdIn(holder, Number(key)) || String(key);
+  }
+  return cleanCategoryName(key) || "Other";
+}
+function categoryKeyIdIn(holder, key) {
+  if (/^\d+$/.test(String(key)) &&
+      categoryNameByIdIn(holder, Number(key))) return Number(key);
+  return ensureCategoryIn(holder, categoryKeyNameIn(holder, key));
+}
 /* categories:end */
 
-/* Built-in categories plus the index's saved category list (which
-   includes income-only categories that never appear in expense
-   aggregates) plus every category already used (from month aggregates
-   and budgets), so imported hierarchies stay selectable. */
-function knownCategories() {
-  const derived = [];
-  for (const entry of Object.values(state.months || {}))
-    derived.push(...Object.keys(entry.categoryExpenseBaseCents || {}));
-  for (const b of state.budgets || []) derived.push(b.category);
-  return mergeCategories(CATEGORIES, state.categories, derived);
+/* Category list for pickers/filter/settings: built-ins are seeded
+   into the index on normalize; derived aggregate/budget keys are
+   ensured here so externally-inserted names stay selectable. */
+function knownCategoryList() {
+  for (const entry of Object.values(state.months || {})) {
+    for (const key of Object.keys(entry.categoryExpenseBaseCents || {}))
+      categoryKeyIdIn(state, key);
+    for (const key of Object.keys(entry.categoryTxCounts || {}))
+      categoryKeyIdIn(state, key);
+  }
+  for (const b of state.budgets || []) recordCategoryIdIn(state, b, true);
+  for (const r of state.recurring || []) recordCategoryIdIn(state, r, true);
+  return sortCategoryList(state.categories || []);
 }
-
-/* Remember a category in the index so it stays in the filter/picker
-   even if it is income-only or its transactions are later removed.
-   persist() saves the index, so callers just persist as usual. */
+function knownCategories() {
+  return knownCategoryList().map((c) => c.name);
+}
+const ensureCategoryId = (name) => ensureCategoryIn(state, name);
+const categoryNameById = (id) => categoryNameByIdIn(state, id);
+const txCategoryName = (t) => recordCategoryNameIn(state, t);
+const txCategoryId = (t, create) => recordCategoryIdIn(state, t, create);
+const categoryKeyName = (key) => categoryKeyNameIn(state, key);
+/* Remember a category in the index (returns its id) so it stays in
+   the filter/picker even if income-only or later unused. */
 function rememberCategory(cat) {
-  const clean = String(cat ?? "").trim();
-  if (!clean) return;
-  state.categories = mergeCategories(state.categories, [clean]);
+  return ensureCategoryIn(state, cat);
+}
+/* Usage per category id from index aggregates (expense totals are
+   always present; counts are complete once migration has run). */
+function categoryUsage() {
+  const usage = {};
+  const bump = (id) => usage[id] || (usage[id] = {count: 0, expense: 0,
+    hasCount: false});
+  for (const entry of Object.values(state.months || {})) {
+    for (const [key, v] of Object.entries(
+        entry.categoryExpenseBaseCents || {}))
+      bump(categoryKeyIdIn(state, key)).expense += v;
+    for (const [key, v] of Object.entries(entry.categoryTxCounts || {})) {
+      const u = bump(categoryKeyIdIn(state, key));
+      u.count += v; u.hasCount = true;
+    }
+  }
+  return usage;
 }
 const setStatus = (msg) => { $("#sync-status").textContent = msg; };
 
@@ -226,12 +412,12 @@ function txBaseCentsPure(t, accountsById, baseCurrency, rateLookup) {
    in base currency. accountTxCounts counts both sides of a transfer
    (account-delete guard). accountFlowBaseCents is income/expense only
    (reports by-account table). */
-function computeMonthAggregates(transactions, accounts, baseCurrency, rateLookup) {
+function computeMonthAggregates(transactions, accounts, baseCurrency, rateLookup, categoryKeyFn) {
   const byId = Object.fromEntries(accounts.map((a) => [a.id, a]));
   const agg = {count: transactions.length, incomeBaseCents: 0,
     expenseBaseCents: 0, netBaseDeltaCents: 0,
-    categoryExpenseBaseCents: {}, accountDeltas: {},
-    accountTxCounts: {}, accountFlowBaseCents: {}};
+    categoryExpenseBaseCents: {}, categoryTxCounts: {},
+    accountDeltas: {}, accountTxCounts: {}, accountFlowBaseCents: {}};
   const delta = (id, cents) => {
     if (id === null || id === undefined) return;
     agg.accountDeltas[id] = (agg.accountDeltas[id] || 0) + cents;
@@ -240,15 +426,19 @@ function computeMonthAggregates(transactions, accounts, baseCurrency, rateLookup
     if (id === null || id === undefined) return;
     agg.accountTxCounts[id] = (agg.accountTxCounts[id] || 0) + 1;
   };
+  const catKey = categoryKeyFn ||
+    ((t) => String(t.categoryId ?? t.category ?? "Other"));
   for (const t of transactions) {
     countTx(t.accountId);
+    const ck = catKey(t);
+    agg.categoryTxCounts[ck] = (agg.categoryTxCounts[ck] || 0) + 1;
     if (t.kind === "expense") {
       delta(t.accountId, -t.amountCents);
       const base = txBaseCentsPure(t, byId, baseCurrency, rateLookup);
       agg.expenseBaseCents += base;
       agg.netBaseDeltaCents -= base;
-      agg.categoryExpenseBaseCents[t.category] =
-        (agg.categoryExpenseBaseCents[t.category] || 0) + base;
+      agg.categoryExpenseBaseCents[ck] =
+        (agg.categoryExpenseBaseCents[ck] || 0) + base;
       const f = agg.accountFlowBaseCents[t.accountId] ||
         (agg.accountFlowBaseCents[t.accountId] = {in: 0, out: 0});
       f.out += base;
@@ -296,20 +486,32 @@ function groupTransactionsByMonth(transactions) {
    Index month entries carry aggregates but no fileId yet. */
 function splitCombinedData(raw, rateLookup) {
   const src = JSON.parse(JSON.stringify(raw || {}));
+  const holder = normalizeCategoriesIn({}, src.categories,
+    src.nextCategoryId);
+  for (const name of CATEGORIES) ensureCategoryIn(holder, name);
+  const convertRec = (rec) => {
+    if (!rec) return rec;
+    rec.categoryId = recordCategoryIdIn(holder, rec, true);
+    delete rec.category;
+    return rec;
+  };
+  const transactions = (src.transactions || []).map(convertRec);
+  const budgets = (src.budgets || []).map(convertRec);
+  const recurring = (src.recurring || []).map(convertRec);
   const index = {
-    schemaVersion: 2, storage: "monthly",
+    schemaVersion: 3, storage: "monthly",
     baseCurrency: src.baseCurrency || "HKD",
     accounts: src.accounts || [],
     exchangeRates: src.exchangeRates || [],
-    budgets: src.budgets || [],
-    recurring: src.recurring || [],
-    categories: mergeCategories(src.categories,
-      (src.transactions || []).map((t) => t.category)),
+    budgets, recurring,
+    categories: holder.categories,
+    nextCategoryId: holder.nextCategoryId,
+    categoryMigrationDone: true,
     nextTransactionId: src.nextTransactionId ||
-      (src.transactions || []).reduce((m, t) => Math.max(m, t.id || 0), 0) + 1,
+      transactions.reduce((m, t) => Math.max(m, t.id || 0), 0) + 1,
     months: {}
   };
-  const monthsTx = groupTransactionsByMonth(src.transactions || []);
+  const monthsTx = groupTransactionsByMonth(transactions);
   const lookup = rateLookup || ((currency) => {
     if (currency === index.baseCurrency) return 1;
     const rows = index.exchangeRates
@@ -326,7 +528,8 @@ function splitCombinedData(raw, rateLookup) {
 }
 
 function isMonthlyIndex(raw) {
-  return !!raw && raw.schemaVersion === 2 && raw.storage === "monthly" &&
+  return !!raw && (raw.schemaVersion === 2 || raw.schemaVersion === 3) &&
+    raw.storage === "monthly" &&
     raw.months && typeof raw.months === "object" && !Array.isArray(raw.transactions);
 }
 
@@ -376,8 +579,8 @@ const nextMonthKey = (mk) => {
 };
 const emptyMonthAggregates = () => ({count: 0, incomeBaseCents: 0,
   expenseBaseCents: 0, netBaseDeltaCents: 0,
-  categoryExpenseBaseCents: {}, accountDeltas: {},
-  accountTxCounts: {}, accountFlowBaseCents: {}});
+  categoryExpenseBaseCents: {}, categoryTxCounts: {},
+  accountDeltas: {}, accountTxCounts: {}, accountFlowBaseCents: {}});
 
 /* Begin/end balance for one account in month `mk`, from index
    aggregates only (no month file download): Begin is the opening
@@ -499,17 +702,39 @@ function cashFlowSeries(accounts, months, opts) {
 
 function normalizeIndex(raw) {
   const s = JSON.parse(JSON.stringify(raw || {}));
-  s.schemaVersion = 2;
+  const wasV3 = s.schemaVersion === 3;
+  s.schemaVersion = 3;
   s.storage = "monthly";
   s.baseCurrency = s.baseCurrency || "HKD";
   s.accounts = s.accounts || [];
   s.exchangeRates = s.exchangeRates || [];
   s.budgets = s.budgets || [];
   s.recurring = s.recurring || [];
-  s.categories = mergeCategories(s.categories);
   s.months = s.months || {};
   s.nextTransactionId = s.nextTransactionId || 1;
   delete s.transactions;
+  // Categories: legacy name strings -> {id, name}; built-ins seeded
+  // with stable ids; aggregate keys rekeyed name -> id (in memory;
+  // persisted with the migration / next save, idempotent on reload).
+  normalizeCategoriesIn(s, s.categories, s.nextCategoryId);
+  for (const name of CATEGORIES) ensureCategoryIn(s, name);
+  for (const rec of [...s.budgets, ...s.recurring]) {
+    rec.categoryId = recordCategoryIdIn(s, rec, true);
+    delete rec.category;
+  }
+  for (const entry of Object.values(s.months)) {
+    for (const field of ["categoryExpenseBaseCents", "categoryTxCounts"]) {
+      if (!entry[field]) continue;
+      const rekeyed = {};
+      for (const [key, v] of Object.entries(entry[field])) {
+        const id = String(categoryKeyIdIn(s, key));
+        rekeyed[id] = (rekeyed[id] || 0) + v;
+      }
+      entry[field] = rekeyed;
+    }
+  }
+  if (!wasV3 && s.categoryMigrationDone === undefined)
+    s.categoryMigrationDone = false;
   recomputeBalances(s);
   return s;
 }
@@ -540,7 +765,8 @@ function refreshMonthAggregates(mk) {
       fileId: cached ? cached.fileId : (prev.fileId ?? null),
       fileName: monthFileName(mk),
       ...computeMonthAggregates(txs,
-        state.accounts, state.baseCurrency, rateToBase)
+        state.accounts, state.baseCurrency, rateToBase,
+        (t) => String(recordCategoryIdIn(state, t, true)))
     };
     if (cached) cached.needsRefill = false;
   }
@@ -549,8 +775,8 @@ function refreshMonthAggregates(mk) {
 
 function monthAggregate(mk) {
   return state.months[mk] || {count: 0, incomeBaseCents: 0, expenseBaseCents: 0,
-    categoryExpenseBaseCents: {}, accountDeltas: {}, accountTxCounts: {},
-    accountFlowBaseCents: {}};
+    categoryExpenseBaseCents: {}, categoryTxCounts: {},
+    accountDeltas: {}, accountTxCounts: {}, accountFlowBaseCents: {}};
 }
 
 /* Rate: base currency per 1 unit of `currency`. null if unknown. */
@@ -581,10 +807,16 @@ function combinedData() {
     const cached = monthCache.get(mk);
     if (cached) transactions.push(...cached.transactions);
   }
-  return {baseCurrency: state.baseCurrency, accounts: state.accounts,
-    transactions, exchangeRates: state.exchangeRates,
+  return {schemaVersion: 3, baseCurrency: state.baseCurrency,
+    accounts: state.accounts,
+    // Human-readable category name alongside the stable id.
+    transactions: transactions.map((t) => ({...t,
+      categoryId: recordCategoryIdIn(state, t, true),
+      category: txCategoryName(t)})),
+    exchangeRates: state.exchangeRates,
     budgets: state.budgets, recurring: state.recurring,
     categories: state.categories || [],
+    nextCategoryId: state.nextCategoryId,
     nextTransactionId: state.nextTransactionId};
 }
 function saveDemo() {
@@ -755,6 +987,7 @@ function canMergeIndex(base, local, remote, dirtyMonthKeys) {
     const c = stripOrderType(idx);
     for (const mk of dirtyMonthKeys) delete (c.months || {})[mk];
     delete c.nextTransactionId; delete c.categories;
+    delete c.nextCategoryId; delete c.categoryMigrationDone;
     return JSON.stringify(c);
   };
   if (clean(local) !== clean(base)) return false;
@@ -885,7 +1118,7 @@ async function doRepairMonthFilesAccess(monthKeys) {
   const repaired = [];
   for (const mk of plan.repair) {
     const created = await createDriveFile(monthFileName(mk),
-      {schemaVersion: 2, month: mk, transactions: [], needsRefill: true});
+      {schemaVersion: 3, month: mk, transactions: [], needsRefill: true});
     const entry = state.months[mk] || {fileName: monthFileName(mk),
       ...emptyMonthAggregates()};
     // Keep aggregates/counts exactly as they are; only repoint the file.
@@ -933,7 +1166,7 @@ function ensureCurrentAndNextMonthFiles() {
       const entry = state.months[mk];
       if (entry && (entry.count || 0) > 0) continue; // repair territory, not ours
       const created = await createDriveFile(monthFileName(mk),
-        {schemaVersion: 2, month: mk, transactions: []});
+        {schemaVersion: 3, month: mk, transactions: []});
       state.months[mk] = {...(entry || emptyMonthAggregates()),
         fileId: created.id, fileName: monthFileName(mk)};
       if (!monthCache.has(mk) || !monthCache.get(mk).transactions.length) {
@@ -1004,8 +1237,15 @@ async function checkSaveConflicts(monthsToSave) {
         // dirty-month transactions (aggregates refreshed by caller).
         const localCategories = state.categories;
         const localNextId = state.nextTransactionId;
+        const localNextCatId = state.nextCategoryId;
         state = applyLocalOrderType(remote, state);
-        state.categories = mergeCategories(state.categories, localCategories);
+        for (const c of localCategories || []) {
+          if (!state.categories.some((x) => x.id === c.id ||
+              x.name.toLowerCase() === c.name.toLowerCase()))
+            state.categories.push(c);
+        }
+        state.nextCategoryId = Math.max(state.nextCategoryId || 1,
+          localNextCatId || 1);
         state.nextTransactionId = Math.max(state.nextTransactionId || 1,
           localNextId || 1);
         driveMeta = meta;
@@ -1032,7 +1272,7 @@ async function doSaveToDrive(force = false) {
       if (!cached) continue;
       refreshMonthAggregates(mk);
       const txSnap = JSON.stringify(cached.transactions);
-      const content = {schemaVersion: 2, month: mk,
+      const content = {schemaVersion: 3, month: mk,
         transactions: cached.transactions,
         ...(cached.needsRefill ? {needsRefill: true} : {})};
       if (cached.fileId) {
@@ -1118,7 +1358,7 @@ async function loadFromDrive() {
       state = normalizeIndex(index);
       for (const [mk, txs] of Object.entries(monthsTx)) {
         if (!txs.length) continue;
-        const content = {schemaVersion: 2, month: mk, transactions: txs};
+        const content = {schemaVersion: 3, month: mk, transactions: txs};
         const existing = await findFileByName(monthFileName(mk));
         let meta;
         if (existing) {
@@ -1147,6 +1387,9 @@ async function loadFromDrive() {
   try { await loadMonth(txMonth); } catch (e) { /* error shown in tab */ }
   setStatus("Loaded from Drive " + new Date().toLocaleTimeString());
   showApp();
+  if (!state.categoryMigrationDone) {
+    await runCategoryMigration();
+  }
   ensureCurrentAndNextMonthFiles();
 }
 
@@ -1261,9 +1504,9 @@ const V2_DONUT_COLORS = ["#4f46e5", "#14b8a6", "#f59e0b", "#f43f5e",
   "#a855f7", "#94a3b8"];
 function v2DonutCardHtml(agg, mk) {
   const parents = {};
-  for (const [cat, v] of Object.entries(agg.categoryExpenseBaseCents || {})) {
+  for (const [key, v] of Object.entries(agg.categoryExpenseBaseCents || {})) {
     if (!(v > 0)) continue;
-    const parent = cat.split(":")[0];
+    const parent = categoryKeyName(key).split(":")[0];
     parents[parent] = (parents[parent] || 0) + v;
   }
   const sorted = Object.entries(parents).sort((a, b) => b[1] - a[1]);
@@ -1812,16 +2055,16 @@ function txRow(t, perspectiveId) {
     ? toBaseCents(t.counterAmountCents ?? t.amountCents, counter.currency)
     : txBaseCents(t);
   return swipeWrap(`<div class="row swipe-inner">
-    ${v2IconChip(t.category, t.kind)}
+    ${v2IconChip(txCategoryName(t), t.kind)}
     <div class="grow">
-      <div class="title">${esc(t.category)}${t.note ? " — " + esc(t.note) : ""}</div>
+      <div class="title">${esc(txCategoryName(t))}${t.note ? " — " + esc(t.note) : ""}</div>
       <div class="meta">${esc(t.date)} · ${esc(shownAccount ? shownAccount.name : "?")} · ${esc(t.kind)}${dest}${esc(orig)}${t.scheduled ? " · scheduled: " + esc(t.scheduled) : ""}</div>
     </div>
     <div class="amount ${cls}">${sign}${fmt(shownCents, shownAccount ? shownAccount.currency : state.baseCurrency)}
       ${shownAccount && shownAccount.currency !== state.baseCurrency && shownBase !== null
         ? `<div class="meta">≈ ${fmt(Math.abs(shownBase))}</div>` : ""}
     </div>
-  </div>`, "edit-tx", "delete-tx", t.id, t.category);
+  </div>`, "edit-tx", "delete-tx", t.id, txCategoryName(t));
 }
 
 /* Top category bar: parents plus indented subcategories; selecting a
@@ -1829,19 +2072,26 @@ function txRow(t, perspectiveId) {
 function renderCategoryBar() {
   const sel = $("#category-filter");
   const current = sel.value;
-  const cats = knownCategories();
-  const parents = [...new Set(cats.map((c) => c.split(":")[0]))].sort();
+  const cats = knownCategoryList();
+  const parents = cats.filter((c) => !c.name.includes(":"));
   let html = '<option value="">All categories</option>';
   for (const p of parents) {
-    html += `<option value="${esc(p)}">${esc(p)}</option>`;
-    for (const c of cats.filter((x) => x.startsWith(p + ":")).sort())
-      html += `<option value="${esc(c)}">&nbsp;&nbsp;${esc(c)}</option>`;
+    html += `<option value="${p.id}">${esc(p.name)}</option>`;
+    for (const c of cats.filter((x) => x.name.startsWith(p.name + ":")))
+      html += `<option value="${c.id}">&nbsp;&nbsp;${esc(c.name)}</option>`;
   }
   sel.innerHTML = html;
   sel.value = current;
 }
-const categoryMatches = (t, filter) =>
-  !filter || t.category === filter || t.category.startsWith(filter + ":");
+/* Filter value is a category id; a parent matches its subcategories
+   (by name hierarchy, dual-read for legacy records). */
+const categoryMatches = (t, filter) => {
+  if (!filter) return true;
+  const filterName = categoryNameById(Number(filter));
+  if (!filterName) return txCategoryId(t, false) === Number(filter);
+  const name = txCategoryName(t);
+  return name === filterName || name.startsWith(filterName + ":");
+};
 
 function monthLoadErrorHtml(mk, e) {
   const is404 = /404/.test(e.message);
@@ -1941,7 +2191,7 @@ function renderTransactions() {
       .sort((a, b) => String(b.date).localeCompare(String(a.date)) || b.id - a.id)
       .filter((t) => !accFilter || t.accountId === Number(accFilter))
       .filter((t) => categoryMatches(t, catFilter))
-      .filter((t) => !q || (t.category + " " + (t.note || "")).toLowerCase().includes(q));
+      .filter((t) => !q || (txCategoryName(t) + " " + (t.note || "")).toLowerCase().includes(q));
     const cachedMonth = monthCache.get(txMonth);
     const awaiting = cachedMonth && cachedMonth.needsRefill &&
       (monthAggregate(txMonth).count || 0) > txs.length;
@@ -2000,7 +2250,7 @@ function renderTransactions() {
       (v2KindFilter === "income" ? "income " :
         v2KindFilter === "expense" ? "expense " : "") +
       "transactions in " + esc(txMonth) +
-      (catFilter ? " for category " + esc(catFilter) : "") + '.</p>');
+      (catFilter ? " for category " + esc(categoryNameById(Number(catFilter)) || catFilter) : "") + '.</p>');
     const spent = rows.filter((t) => t.kind === "expense")
       .reduce((s, t) => s + txBaseCents(t), 0);
     const earned = rows.filter((t) => t.kind === "income")
@@ -2154,7 +2404,8 @@ function renderReports() {
   // Hierarchical categories ("Food:Lunch") roll up to the parent, with
   // subcategory detail listed under it.
   const parents = {};
-  for (const [cat, v] of Object.entries(byCategory)) {
+  for (const [key, v] of Object.entries(byCategory)) {
+    const cat = categoryKeyName(key);
     const parent = cat.split(":")[0];
     const p = parents[parent] || (parents[parent] = {total: 0, subs: []});
     p.total += v;
@@ -2478,7 +2729,7 @@ function renderForecast() {
     return swipeWrap(`<div class="row swipe-inner"><div class="grow">
         <div class="title">${esc(r.name)}</div>
         <div class="meta">${esc(r.kind)} · ${esc(r.frequency)} · next ${esc(r.nextDate)}
-          · ${esc(acc ? acc.name : "")} · ${esc(r.category || "")}
+          · ${esc(acc ? acc.name : "")} · ${esc(recordCategoryNameIn(state, r))}
           ${r.active === false ? " · paused" : ""}</div></div>
       <div class="amount ${r.kind === "income" ? "pos" : "neg"}">
         ${r.kind === "income" ? "+" : "−"}${fmt(r.amountCents, r.currency)}</div>
@@ -2509,6 +2760,253 @@ function renderSettings() {
       " month file(s) (money-expense-tracker-YYYY-MM.json), loaded on demand" +
       (driveMeta ? " · index version " + driveMeta.version : "");
   $("#reload-btn").disabled = mode === "demo";
+  renderCategorySettings();
+}
+
+/* ---------------- category management + migration ----------------
+   Settings > Categories: rename (id stable, history follows with
+   no month rewrite), merge (month files rewritten in batches),
+   delete (unused only), add. The one-time schema-3 migration
+   rewrites legacy category name strings to categoryId in every
+   month file, in batches with progress; dual-read keeps the app
+   correct if it is cancelled/interrupted and it resumes next load. */
+let catRewriteCancel = false;
+function catProgressOverlay(title) {
+  let el = $("#cat-progress-overlay");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "cat-progress-overlay";
+    el.className = "cat-progress-overlay";
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-modal", "true");
+    el.innerHTML = '<div class="cat-progress-card">' +
+      '<h2 class="cat-progress-title"></h2>' +
+      '<p class="cat-progress-text"></p>' +
+      '<div class="cat-progress-track"><div class="cat-progress-fill"></div></div>' +
+      '<p class="hint">Keep the app open. You can cancel and finish ' +
+      'later — records stay readable either way.</p>' +
+      '<button type="button" class="cat-progress-cancel">Cancel</button></div>';
+    document.body.appendChild(el);
+    el.querySelector(".cat-progress-cancel").onclick = () => {
+      catRewriteCancel = true;
+      el.querySelector(".cat-progress-text").textContent =
+        "Cancelling after the current batch…";
+    };
+  }
+  catRewriteCancel = false;
+  el.querySelector(".cat-progress-title").textContent = title;
+  el.querySelector(".cat-progress-cancel").disabled = false;
+  el.hidden = false;
+  return {
+    update(done, total, label) {
+      el.querySelector(".cat-progress-text").textContent =
+        label + " " + done + " / " + total + " month(s)";
+      el.querySelector(".cat-progress-fill").style.width =
+        (total ? Math.round(done / total * 100) : 100) + "%";
+    },
+    close() { el.hidden = true; }
+  };
+}
+
+/* Convert one transaction to categoryId-only in place. */
+function convertTxCategory(t) {
+  t.categoryId = recordCategoryIdIn(state, t, true);
+  delete t.category;
+  return t;
+}
+
+/* Rewrite month files in batches. transform(txs) mutates records;
+   each batch saves month file(s) first, then the index (existing
+   save machinery, conflict-checked). Returns {done, cancelled}. */
+async function rewriteMonthsBatched(monthKeys, title, transform) {
+  const overlay = catProgressOverlay(title);
+  let done = 0;
+  try {
+    for (let i = 0; i < monthKeys.length; i += 8) {
+      if (catRewriteCancel) return {done, cancelled: true};
+      const batch = monthKeys.slice(i, i + 8);
+      for (const mk of batch) {
+        const cached = await loadMonth(mk);
+        transform(cached.transactions);
+        dirtyMonths.add(mk);
+        refreshMonthAggregates(mk);
+      }
+      indexDirty = true;
+      if (mode === "demo") saveDemo();
+      else if (!(await saveToDrive())) {
+        throw new Error("Drive changed elsewhere — reload, then retry.");
+      }
+      done += batch.length;
+      overlay.update(done, monthKeys.length, "Updated");
+    }
+    return {done, cancelled: false};
+  } finally { overlay.close(); }
+}
+
+async function runCategoryMigration() {
+  if (!state || state.categoryMigrationDone) return;
+  const monthKeys = Object.keys(state.months || {}).sort()
+    .filter((mk) => {
+      const e = state.months[mk];
+      return e && e.fileId && !e.needsRefill && (e.count || 0) > 0;
+    });
+  try {
+    const res = await rewriteMonthsBatched(monthKeys,
+      "Updating categories to IDs…",
+      (txs) => txs.forEach(convertTxCategory));
+    if (res.cancelled) {
+      setStatus("Category update paused at " + res.done + "/" +
+        monthKeys.length + " months — it resumes next time you open the app.");
+      return;
+    }
+    state.categoryMigrationDone = true;
+    indexDirty = true;
+    if (mode === "demo") saveDemo();
+    else await saveToDrive();
+    setStatus("Categories updated to IDs (" + monthKeys.length +
+      " month(s)). Rename them in Settings > Categories.");
+    renderAll();
+  } catch (err) {
+    setStatus("Category update stopped: " + err.message +
+      " It will resume next time you open the app.");
+  }
+}
+
+function renderCategorySettings() {
+  const host = $("#category-list");
+  if (!host || !state) return;
+  const usage = categoryUsage();
+  const cats = knownCategoryList();
+  host.innerHTML = cats.map((c) => {
+    const u = usage[c.id];
+    const depth = c.name.split(":").length - 1;
+    const meta = u
+      ? (u.hasCount ? u.count + " transaction(s)" : "in use") +
+        (u.expense ? " · spent " + fmt(u.expense) : "")
+      : "unused";
+    return `<div class="cat-mgmt-row" style="padding-left:calc(.8rem + ${depth * 1.1}rem)">
+      <div class="grow"><div class="title">${esc(c.name)}</div>
+      <div class="meta">#${c.id} · ${esc(meta)}</div></div>
+      <button type="button" class="small" data-action="rename-category" data-id="${c.id}">Rename</button>
+      <button type="button" class="small" data-action="merge-category" data-id="${c.id}">Merge</button>
+      <button type="button" class="small" data-action="delete-category" data-id="${c.id}">Delete</button>
+    </div>`;
+  }).join("") || '<p class="empty">No categories yet.</p>';
+}
+
+function categoryAddForm() {
+  openForm("Add category", [
+    {name: "name", label: "Name (use Parent:Child for a subcategory)",
+     required: true, value: ""}
+  ], (d) => {
+    const name = cleanCategoryName(d.name);
+    if (!name) throw new Error("Name is required.");
+    if (findCategoryByNameIn(state, name))
+      throw new Error("That category already exists.");
+    ensureCategoryId(name);
+    persist();
+  });
+}
+function categoryRenameForm(cat) {
+  if (!cat) return;
+  openForm("Rename category", [
+    {name: "name", label: "Name (subcategories follow a parent rename)",
+     required: true, value: cat.name}
+  ], (d) => {
+    const renamed = renameCategoryInList(state.categories, cat.id, d.name);
+    if (!renamed) throw new Error(
+      "That name is empty or already used by another category.");
+    state.categories = renamed;
+    persist();
+  });
+}
+function categoryMergeForm(cat) {
+  if (!cat) return;
+  const targets = knownCategoryList()
+    .filter((c) => c.id !== cat.id &&
+      !c.name.startsWith(cat.name + ":"))
+    .map((c) => ({value: c.id, label: c.name}));
+  if (!targets.length) { alert("No other category to merge into."); return; }
+  openForm("Merge category", [
+    {name: "targetId", label: "Merge “" + cat.name + "” into",
+     type: "select", value: targets[0].value, options: targets}
+  ], async (d) => {
+    const target = categoryNameById(Number(d.targetId));
+    if (!confirm("Merge “" + cat.name + "” into “" + target +
+        "”? All its transactions move; subcategories move under “" +
+        target + "” (merging where they already exist).")) return;
+    await mergeCategory(cat.id, Number(d.targetId));
+  });
+}
+async function mergeCategory(fromId, toId) {
+  const plan = mergeCategoryPlan(state.categories, fromId, toId);
+  if (!plan) { alert("That merge is not possible."); return; }
+  const mapped = new Set(Object.keys(plan.mapping).map(Number));
+  // Months to rewrite: those whose aggregates mention a mapped id;
+  // if counts are incomplete (pre-migration), rewrite every month.
+  const allMonths = Object.keys(state.months || {}).sort()
+    .filter((mk) => state.months[mk] && state.months[mk].fileId &&
+      !state.months[mk].needsRefill);
+  const countsComplete = allMonths.every((mk) =>
+    state.months[mk].categoryTxCounts);
+  const monthKeys = countsComplete ? allMonths.filter((mk) => {
+    const e = state.months[mk];
+    return [...mapped].some((id) =>
+      (e.categoryTxCounts || {})[id] ||
+      (e.categoryExpenseBaseCents || {})[id]);
+  }) : allMonths;
+  // Source categories stay until the rewrite completes, so an
+  // interrupted merge still displays every record correctly.
+  const res = await rewriteMonthsBatched(monthKeys,
+    "Merging categories…", (txs) => {
+      for (const t of txs) {
+        const id = recordCategoryIdIn(state, t, true);
+        t.categoryId = plan.mapping[id] ?? id;
+        delete t.category;
+      }
+    });
+  if (res.cancelled) {
+    setStatus("Merge paused — run Merge again to finish it.");
+    renderAll();
+    return;
+  }
+  for (const [id, name] of Object.entries(plan.renames)) {
+    const c = state.categories.find((x) => x.id === Number(id));
+    if (c) c.name = name;
+  }
+  state.categories = state.categories
+    .filter((c) => !plan.removeIds.includes(c.id));
+  for (const r of [...(state.budgets || []), ...(state.recurring || [])]) {
+    const id = recordCategoryIdIn(state, r, true);
+    r.categoryId = plan.mapping[id] ?? id;
+    delete r.category;
+  }
+  persist();
+  if (mode !== "demo") await saveToDrive();
+}
+function categoryDelete(cat) {
+  if (!cat) return;
+  const usage = categoryUsage()[cat.id];
+  const children = state.categories.some(
+    (c) => c.name.startsWith(cat.name + ":"));
+  const referenced = [...(state.budgets || []), ...(state.recurring || [])]
+    .some((r) => recordCategoryIdIn(state, r, false) === cat.id);
+  if (children) {
+    alert("“" + cat.name + "” has subcategories — merge or delete those first.");
+    return;
+  }
+  if ((usage && (usage.count > 0 || usage.expense !== 0)) || referenced) {
+    alert("“" + cat.name + "” is in use — merge it into another " +
+      "category instead of deleting.");
+    return;
+  }
+  if (!state.categoryMigrationDone && mode !== "demo") {
+    alert("Wait for the category update to finish before deleting.");
+    return;
+  }
+  if (!confirm("Delete unused category “" + cat.name + "”?")) return;
+  state.categories = state.categories.filter((c) => c.id !== cat.id);
+  persist();
 }
 
 function renderAll() {
@@ -2544,7 +3042,7 @@ function wireCategoryCombos(form, dialog) {
     const input = combo.querySelector(".cat-combo-input");
     const btn = combo.querySelector(".cat-combo-btn");
     const panel = combo.querySelector(".cat-combo-panel");
-    const all = knownCategories();
+    const all = knownCategoryList();
     let items = [];
     let active = -1;
     let suppressOpen = false; // choose() refocus/dispatch must not reopen
@@ -2552,15 +3050,15 @@ function wireCategoryCombos(form, dialog) {
     const renderItems = () => {
       const current = input.value.trim();
       panel.innerHTML = items.length ? items.map((c, i) => {
-        const depth = c.split(":").length - 1;
+        const depth = c.name.split(":").length - 1;
         const cls = "cat-combo-item" + (depth ? " is-sub" : " is-parent") +
-          (c === current ? " is-current" : "") +
+          (c.name === current ? " is-current" : "") +
           (i === active ? " is-active" : "");
         return `<div class="${cls}" role="option" id="cat-opt-${i}"` +
-          ` aria-selected="${c === current}" data-index="${i}"` +
+          ` aria-selected="${c.name === current}" data-index="${i}" data-id="${c.id}"` +
           ` style="padding-left:calc(.8rem + ${depth * 1.1}rem)">` +
-          `<span class="cat-combo-name">${esc(c)}</span>` +
-          (c === current ? `<span class="cat-combo-check">✓</span>` : "") +
+          `<span class="cat-combo-name">${esc(c.name)}</span>` +
+          (c.name === current ? `<span class="cat-combo-check">✓</span>` : "") +
           `</div>`;
       }).join("") :
         `<div class="cat-combo-empty">No match — saving keeps ` +
@@ -2590,9 +3088,11 @@ function wireCategoryCombos(form, dialog) {
         Math.max(120, Math.min(desired, flip ? above : below)) + "px";
     };
     const open = (filterByText) => {
-      items = filterByText ? filterCategories(all, input.value)
+      items = filterByText
+        ? all.filter((c) => !input.value.trim() ||
+            c.name.toLowerCase().includes(input.value.trim().toLowerCase()))
         : all.slice();
-      active = items.indexOf(input.value.trim());
+      active = items.findIndex((c) => c.name === input.value.trim());
       panel.hidden = false;
       combo.classList.add("open");
       input.setAttribute("aria-expanded", "true");
@@ -2608,7 +3108,8 @@ function wireCategoryCombos(form, dialog) {
     };
     const choose = (i) => {
       if (i < 0 || i >= items.length) return;
-      input.value = items[i];
+      input.value = items[i].name;
+      input.dataset.categoryId = items[i].id;
       suppressOpen = true;
       input.dispatchEvent(new Event("input", {bubbles: true}));
       input.dispatchEvent(new Event("change", {bubbles: true}));
@@ -2632,7 +3133,13 @@ function wireCategoryCombos(form, dialog) {
     };
     input.addEventListener("focus", () => { if (!suppressOpen) open(false); });
     input.addEventListener("click", () => { if (!isOpen()) open(false); });
-    input.addEventListener("input", () => { if (!suppressOpen) open(true); });
+    input.addEventListener("input", () => {
+      if (input.dataset.categoryId &&
+          categoryNameById(Number(input.dataset.categoryId)) !==
+            input.value.trim())
+        delete input.dataset.categoryId;
+      if (!suppressOpen) open(true);
+    });
     btn.addEventListener("pointerdown", (e) => e.preventDefault());
     btn.addEventListener("click", (e) => {
       e.preventDefault(); e.stopPropagation();
@@ -2716,6 +3223,7 @@ function openForm(title, fields, onSubmit, onOpen) {
       <span class="cat-combo">
         <input name="${f.name}" type="text" class="cat-combo-input"
           value="${esc(f.value ?? "")}" autocomplete="off"
+          ${f.categoryId != null ? `data-category-id="${f.categoryId}"` : ""}
           role="combobox" aria-expanded="false" aria-haspopup="listbox"
           aria-controls="cat-combo-list" aria-autocomplete="list">
         <button type="button" class="cat-combo-btn" tabindex="-1"
@@ -2776,6 +3284,9 @@ function openForm(title, fields, onSubmit, onOpen) {
   form.onsubmit = async (e) => {
     e.preventDefault();
     const data = Object.fromEntries(new FormData(form).entries());
+    const catInput = form.querySelector(".cat-combo-input");
+    if (catInput && catInput.dataset.categoryId)
+      data.categoryId = catInput.dataset.categoryId;
     try {
       await onSubmit(data);
       dialog.close();
@@ -2805,7 +3316,7 @@ function txForm(existing, prefillAccountId) {
   // keeps the transaction's own date. Saving sets the shared month
   // to the transaction's month and re-renders, staying in Register.
   const addDefaultDate = existing ? null : defaultTxDate();
-  const t = existing || {kind: "expense", date: addDefaultDate, category: "Other",
+  const t = existing || {kind: "expense", date: addDefaultDate, categoryId: ensureCategoryId("Other"),
     accountId: (accountById(prefillAccountId) && prefillAccountId) ||
       (state.accounts[0] && state.accounts[0].id)};
   const acc = accountById(t.accountId) || state.accounts[0];
@@ -2835,7 +3346,8 @@ function txForm(existing, prefillAccountId) {
     {name: "counterAmount", label: "Amount arriving in destination currency (blank = same)",
      type: "number", step: "0.01", hidden: t.kind !== "transfer",
      value: t.counterAmountCents != null ? t.counterAmountCents / 100 : ""},
-    {name: "category", label: "Category", type: "category", value: t.category},
+    {name: "category", label: "Category", type: "category",
+     value: txCategoryName(t), categoryId: txCategoryId(t, true)},
     {name: "note", label: "Note", value: t.note || ""}
   ], async (d) => {
     const account = accountById(Number(d.accountId));
@@ -2877,7 +3389,10 @@ function txForm(existing, prefillAccountId) {
       rateToBase: rBase ?? 1, rateDate: d.date,
       baseAmountCents, baseCurrency: state.baseCurrency,
       counterAccountId, counterAmountCents,
-      category: d.category || "Other", date: d.date, note: d.note || ""
+      categoryId: d.categoryId &&
+        categoryNameById(Number(d.categoryId)) === (d.category || "").trim()
+        ? Number(d.categoryId) : ensureCategoryId(d.category || "Other"),
+      date: d.date, note: d.note || ""
     };
     // Load the destination month (and the source month on a cross-month
     // edit) before mutating, so saving never clobbers unloaded records.
@@ -2889,7 +3404,7 @@ function txForm(existing, prefillAccountId) {
       monthsTx[mk] = monthCache.get(mk).transactions;
     }
     const affected = moveTransaction(monthsTx, record);
-    rememberCategory(record.category);
+    // categoryId already resolved/created above.
     if (!existing) state.nextTransactionId++;
     setSharedMonth(targetMonth);
     persist(affected);
@@ -2980,7 +3495,7 @@ function reconcileForm(account) {
         baseAmountCents: Math.abs(toBaseCents(diff, account.currency) ?? diff),
         baseCurrency: state.baseCurrency,
         counterAccountId: null, counterAmountCents: null,
-        category: "Reconciliation", date: d.date,
+        categoryId: ensureCategoryId("Reconciliation"), date: d.date,
         note: "Balancing adjustment to statement " + fmt(statementCents, account.currency)
       });
       persist([mk]);
@@ -2992,7 +3507,8 @@ function reconcileForm(account) {
 
 function recurringForm(existing) {
   const r = existing || {kind: "expense", frequency: "monthly",
-    currency: state.baseCurrency, nextDate: todayISO(), category: "Other",
+    currency: state.baseCurrency, nextDate: todayISO(),
+    categoryId: ensureCategoryId("Other"),
     accountId: state.accounts[0] && state.accounts[0].id, active: true};
   openForm(existing ? "Edit recurring item" : "Add recurring item", [
     {name: "name", label: "Name", value: r.name || "", required: true},
@@ -3004,7 +3520,9 @@ function recurringForm(existing) {
      options: currencyOptions()},
     {name: "accountId", label: "Account", type: "select", value: r.accountId,
      options: accountOptions()},
-    {name: "category", label: "Category", type: "category", value: r.category},
+    {name: "category", label: "Category", type: "category",
+     value: recordCategoryNameIn(state, r),
+     categoryId: recordCategoryIdIn(state, r, true)},
     {name: "frequency", label: "Frequency", type: "select", value: r.frequency,
      options: ["weekly", "monthly", "yearly"]},
     {name: "nextDate", label: "Next date", type: "date", value: r.nextDate, required: true},
@@ -3015,7 +3533,10 @@ function recurringForm(existing) {
     const record = {
       id: existing ? existing.id : nextId(state.recurring),
       name: d.name.trim(), kind: d.kind, amountCents, currency: d.currency,
-      accountId: Number(d.accountId), category: d.category || "Other",
+      accountId: Number(d.accountId),
+      categoryId: d.categoryId &&
+        categoryNameById(Number(d.categoryId)) === (d.category || "").trim()
+        ? Number(d.categoryId) : ensureCategoryId(d.category || "Other"),
       frequency: d.frequency, nextDate: d.nextDate, active: !!d.active
     };
     if (existing) Object.assign(existing, record);
@@ -3381,13 +3902,17 @@ function importCsvRows(data, rows, rateLookup, allocateId) {
     transferLegs.get(key).push(Math.abs(amt));
   }
 
-  const dupKey = (date, accountId, amountCents, category, note) =>
-    [date, accountId, amountCents, category, note].join("|");
+  if (!Array.isArray(data.categories)) data.categories = [];
+  if (!data.nextCategoryId) data.nextCategoryId =
+    data.categories.reduce((m, c) => Math.max(m, c.id || 0), 0) + 1;
+  const dupKey = (date, accountId, amountCents, categoryId, note) =>
+    [date, accountId, amountCents, categoryId, note].join("|");
   // Multiset dedupe: identical rows can be legitimate repeats (two same
   // lunches), so a row is a duplicate only beyond the count already held.
   const seen = new Map();
   for (const t of data.transactions) {
-    const k = dupKey(t.date, t.accountId, t.amountCents, t.category, t.note || "");
+    const k = dupKey(t.date, t.accountId, t.amountCents,
+      recordCategoryIdIn(data, t, true), t.note || "");
     seen.set(k, (seen.get(k) || 0) + 1);
   }
   const rowSeen = new Map();
@@ -3447,7 +3972,8 @@ function importCsvRows(data, rows, rateLookup, allocateId) {
           : (source.currency === dest.currency ? originalAmountCents : null);
         if (sourceAmountCents === null) { summary.failed++; continue; }
         category = "Transfer";
-        const key = dupKey(date, source.id, sourceAmountCents, category, note);
+        const categoryId = ensureCategoryIn(data, category);
+        const key = dupKey(date, source.id, sourceAmountCents, categoryId, note);
         if (isDuplicate(key)) { summary.skippedDuplicates++; continue; }
         const rBase = rateLookup(source.currency);
         data.transactions.push({
@@ -3461,7 +3987,7 @@ function importCsvRows(data, rows, rateLookup, allocateId) {
           baseCurrency: data.baseCurrency,
           counterAccountId: dest.id,
           counterAmountCents: originalAmountCents,
-          category, date, note, scheduled
+          categoryId, date, note, scheduled
         });
         summary.imported++;
         continue;
@@ -3501,7 +4027,8 @@ function importCsvRows(data, rows, rateLookup, allocateId) {
         }
       }
 
-      const key = dupKey(date, account.id, amountCents, category, note);
+      const categoryId = ensureCategoryIn(data, category);
+      const key = dupKey(date, account.id, amountCents, categoryId, note);
       if (isDuplicate(key)) { summary.skippedDuplicates++; continue; }
 
       data.transactions.push({
@@ -3510,7 +4037,7 @@ function importCsvRows(data, rows, rateLookup, allocateId) {
         amountCents, originalAmountCents, currency: entered, rateToAccount,
         rateToBase: rBase ?? 1, rateDate: date, baseAmountCents,
         baseCurrency: data.baseCurrency, counterAccountId, counterAmountCents,
-        category, date, note, scheduled
+        categoryId, date, note, scheduled
       });
       summary.imported++;
     } catch {
@@ -3530,11 +4057,14 @@ async function importCsvText(text) {
   const working = {
     baseCurrency: state.baseCurrency,
     accounts: state.accounts,
+    categories: state.categories,
+    nextCategoryId: state.nextCategoryId,
     transactions: affected.flatMap((mk) => monthCache.get(mk).transactions)
   };
   const summary = importCsvRows(working, rows, rateToBase,
     () => state.nextTransactionId++);
-  for (const t of working.transactions) rememberCategory(t.category);
+  state.nextCategoryId = working.nextCategoryId;
+  for (const t of working.transactions) convertTxCategory(t);
   const byMonth = groupTransactionsByMonth(working.transactions);
   const changed = [];
   for (const mk of affected) {
@@ -3651,6 +4181,7 @@ function startDemo() {
     monthCache.set(txMonth, {transactions: [], fileId: null, meta: null});
   }
   setStatus("Demo mode · data in this browser only");
+  saveDemo(); // persist schema-3 conversion of any legacy demo data
   showApp();
 }
 
@@ -3693,7 +4224,14 @@ function handleItemAction(action, id, btn) {
   } else if (action === "repair-months") {
     repairMonthFilesAccess().catch((err) =>
       setStatus("Repair failed: " + err.message));
-  } else if (action === "edit-account") accountForm(accountById(id));
+  } else if (action === "add-category") categoryAddForm();
+  else if (action === "rename-category")
+    categoryRenameForm(state.categories.find((c) => c.id === id));
+  else if (action === "merge-category")
+    categoryMergeForm(state.categories.find((c) => c.id === id));
+  else if (action === "delete-category")
+    categoryDelete(state.categories.find((c) => c.id === id));
+  else if (action === "edit-account") accountForm(accountById(id));
   else if (action === "reconcile") reconcileForm(accountById(id));
   else if (action === "delete-account") {
     // Guard from index aggregates: no need to load every month.

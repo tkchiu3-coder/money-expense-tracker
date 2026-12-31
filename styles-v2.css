@@ -1492,3 +1492,43 @@ html.bio-locked #signin-screen, html.bio-locked .banner {
 /* Force-reload tap feedback: spin while caches clear + navigate. */
 .icon-btn.spinning .icon-svg { animation: met-spin .8s linear infinite; }
 @keyframes met-spin { to { transform: rotate(360deg); } }
+
+/* Category management (Settings) + migration progress overlay. */
+.cat-mgmt-row {
+  display: flex; align-items: center; gap: .5rem;
+  padding: .55rem .8rem; margin-bottom: .4rem;
+  background: var(--card); color: var(--text);
+  border: 1px solid var(--border); border-radius: 12px;
+}
+.cat-mgmt-row .grow { flex: 1 1 auto; min-width: 0; }
+.cat-mgmt-row .title { font-weight: 600; overflow-wrap: anywhere; }
+.cat-mgmt-row .meta { color: var(--muted); font-size: .85rem; }
+.cat-mgmt-row button { flex: none; min-height: 40px; }
+@media (max-width: 560px) {
+  .cat-mgmt-row { flex-wrap: wrap; }
+  .cat-mgmt-row .grow { flex-basis: 100%; }
+}
+.cat-progress-overlay {
+  position: fixed; inset: 0; z-index: 120;
+  display: flex; align-items: center; justify-content: center;
+  padding: 1rem; background: rgba(10, 10, 25, .55);
+}
+.cat-progress-overlay[hidden] { display: none; }
+.cat-progress-card {
+  background: var(--card); color: var(--text);
+  border: 1px solid var(--border); border-radius: 20px;
+  box-shadow: var(--shadow, 0 8px 24px rgba(0,0,0,.18));
+  padding: 1.5rem; max-width: 400px; width: 100%; text-align: center;
+  display: flex; flex-direction: column; align-items: center; gap: .75rem;
+}
+.cat-progress-card h2 { margin: 0; font-size: 1.15rem; }
+.cat-progress-text { margin: 0; color: var(--muted); }
+.cat-progress-track {
+  width: 100%; height: 10px; border-radius: 999px;
+  background: var(--border); overflow: hidden;
+}
+.cat-progress-fill {
+  height: 100%; width: 0; border-radius: 999px;
+  background: var(--accent); transition: width .25s ease;
+}
+.cat-progress-card button { min-height: var(--control-h, 48px); }

@@ -11,20 +11,26 @@ index/JS version skew with one guarded reload; Settings shows the
 current build. Force reload cannot beat GitHub Pages deploy lag
 for a just-pushed build (usually a few minutes).
 all data lives in JSON files in the owner's Google Drive, split one
-file per month to minimize data loading (schemaVersion 2, "monthly"):
+file per month to minimize data loading (schemaVersion 3, "monthly";
+schemaVersion 2 data is dual-read and migrated in-app, see Categories):
 
 - `money-expense-tracker-data.json` — the **index**: `baseCurrency`,
   `accounts`, `exchangeRates`, `budgets`, `recurring`,
-  `nextTransactionId`, and a `months` map keyed `YYYY-MM`. Each month
-  entry holds `fileId`, `fileName`, `count`, `incomeBaseCents`,
-  `expenseBaseCents`, `categoryExpenseBaseCents`,
+  `categories` (`[{id, name}]`), `nextCategoryId`,
+  `categoryMigrationDone`, `nextTransactionId`, and a `months` map
+  keyed `YYYY-MM`. Each month entry holds `fileId`, `fileName`,
+  `count`, `incomeBaseCents`, `expenseBaseCents`,
+  `categoryExpenseBaseCents` and `categoryTxCounts` (both keyed by
+  category **id**, as a string),
   `accountDeltas` (balance movement per account, in that account's
   currency), `accountTxCounts`, and `accountFlowBaseCents`
   (`{accountId: {in, out}}`, income/expense in base currency). These
   aggregates are enough for balances, overview, forecast and
   the last-6-months report without downloading transaction files.
 - `money-expense-tracker-YYYY-MM.json` — one per month:
-  `{schemaVersion: 2, month: "YYYY-MM", transactions: [...]}`.
+  `{schemaVersion: 3, month: "YYYY-MM", transactions: [...]}`.
+  Transactions store `categoryId` (never a category name string);
+  budgets/recurring likewise.
   A month file is created lazily on the first transaction saved in
   that month. On load the app also pre-creates app-owned files for the
   current and next month (best-effort) so Muse can insert into those
@@ -40,9 +46,38 @@ in memory); Reports loads the selected month on demand. Add/edit
 dialogs never autofocus a field. Adding, editing
 (including moving a transaction across months) or deleting saves only
 the affected month file(s) plus the index with refreshed aggregates.
-CSV import loads/saves only the months the CSV touches. Export JSON
-loads all months and downloads the combined old shape; Import JSON
-(replace all) splits the import back into monthly files.
+CSV import loads/saves only the months the CSV touches (category
+names resolve to existing category ids or create new ones; dedupe
+compares the resolved id). Export JSON loads all months and
+downloads the combined shape with `categories: [{id, name}]`,
+`nextCategoryId`, and each transaction carrying both `categoryId`
+and the human-readable `category` name; Import JSON (replace all)
+accepts that shape and the old name-only shape, splitting either
+back into monthly files with category ids.
+
+## Categories (IDs, Settings > Categories)
+
+Categories live in the index as `{id, name}` with hierarchical
+names (`Food:Lunch` rolls up to `Food`). **Settings > Categories**
+lists them with usage counts: **Rename** changes the name only
+(id stable, all history follows instantly; renaming a parent also
+renames its subcategories' prefix), **Merge** moves a category's
+transactions into another category (subcategories move under the
+target, merging where they already exist; month files are rewritten
+in batches with progress), **Delete** works only when unused, and
+**Add category** creates one (`Parent:Child` for a subcategory).
+Duplicate names are rejected case-insensitively.
+
+Upgrading schemaVersion 2 data: on first load the app assigns ids
+to every category (index list, aggregate keys, built-ins), then
+rewrites each month file in batches with a progress overlay,
+converting legacy `category` name strings to `categoryId` and
+refreshing aggregates (month file first, then index, per batch).
+It is idempotent and resumable: cancelling or closing mid-way
+leaves a dual-read state (legacy names and ids both display
+correctly) and the migration resumes on next load;
+`categoryMigrationDone` is set only when every month is converted.
+Keep the app open until it finishes.
 
 Amounts are stored in cents; a credit account's `balanceCents` is
 negative when money is owed (derived: opening balance + sum of
@@ -224,7 +259,7 @@ preserved. So:
 - **Repair**: the app probes every month in
   the index; for each 404 month it creates a new app-owned
   `money-expense-tracker-YYYY-MM.json` containing
-  `{schemaVersion: 2, month, transactions: [], needsRefill: true}`,
+  `{schemaVersion: 3, month, transactions: [], needsRefill: true}`,
   repoints `months[mk].fileId` at it, sets `needsRefill: true` on the
   index entry, and keeps all aggregates/counts unchanged. Muse then
   refills: write the month's transactions into that file (removing
@@ -244,17 +279,29 @@ preserved. So:
    import via the app, or run Repair + refill for older months —
    do **not** create a month file through the Drive connection and
    expect the app to read it.
-3. Load that month's file (`months["YYYY-MM"].fileId`), append the
+3. Resolve the category: find it in the index `categories`
+   (`[{id, name}]`, case-insensitive, hierarchical names like
+   `Food:Lunch` — ensure the parent exists too) or append
+   `{id: nextCategoryId, name}` and increment `nextCategoryId`.
+   Write the transaction with `categoryId` only — never a
+   `category` name string. If `categoryMigrationDone` is not yet
+   true, still write `categoryId`; the app dual-reads legacy
+   records until its migration finishes.
+4. Load that month's file (`months["YYYY-MM"].fileId`), append the
    transaction with `id` = `nextTransactionId`, and increment
    `nextTransactionId` in the index. Amounts in cents; `kind` is
    `expense` / `income` / `transfer` / `adjustment` (adjustment
    amount is signed); set `baseAmountCents` / `baseCurrency` like
    existing records.
-4. Refresh that month's aggregates in the index from the month's full
+5. Refresh that month's aggregates in the index from the month's full
    transaction list (`count`, `incomeBaseCents`, `expenseBaseCents`,
-   `categoryExpenseBaseCents`, `accountDeltas`, `accountTxCounts`,
+   `categoryExpenseBaseCents` and `categoryTxCounts` keyed by
+   category id as a string, `accountDeltas`, `accountTxCounts`,
    `accountFlowBaseCents`). Preserve `fileId`/`fileName`; clear
    `needsRefill` only when the file again holds the full records.
-5. Save the month file first, then the index. If the app is open, its
+   When refilling a repaired month, write `categoryId` on every
+   transaction (converting any legacy `category` names via the
+   index category list).
+6. Save the month file first, then the index. If the app is open, its
    next save will detect the changed `version`/`modifiedTime` and ask
    the user to reload instead of overwriting your insert.
