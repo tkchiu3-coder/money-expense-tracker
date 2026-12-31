@@ -102,6 +102,19 @@ const todayISO = () => {
   return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") +
     "-" + String(d.getDate()).padStart(2,"0");
 };
+/* Add-transaction default date: the selected (shared) month from the
+   month picker, with today's day-of-month clamped to that month's
+   last day (today 31st viewing Nov -> Nov 30; current month -> today;
+   no month picked yet -> current month, i.e. today). */
+const defaultTxDate = () => {
+  const today = todayISO();
+  const mk = getSharedMonth();
+  if (!/^\d{4}-\d{2}$/.test(mk || "")) return today;
+  const [y, m] = mk.split("-").map(Number);
+  const lastDay = new Date(y, m, 0).getDate();
+  const day = Math.min(Number(today.slice(8, 10)), lastDay);
+  return mk + "-" + String(day).padStart(2, "0");
+};
 /* Money display: HKD amounts show a plain $ (never HK$), whatever the
    base currency; every other currency keeps its Intl prefix/code. */
 const fmt = (cents, currency) => {
@@ -2516,11 +2529,12 @@ function openForm(title, fields, onSubmit, onOpen) {
     }
     const inputHtml = `<input name="${f.name}" type="${f.type || "text"}"
         value="${esc(f.value ?? "")}" ${f.step ? `step="${f.step}"` : ""}
+        ${f.refillValue ? `data-refill="${esc(f.refillValue)}"` : ""}
         ${f.list ? `list="${f.list}"` : ""} ${f.required ? "required" : ""}>`;
     if (f.type === "date") {
       // Native date pickers offer Reset/Clear, which blanks the field;
       // a required date must never be blank, so offer Today instead
-      // and refill today if it is cleared (wired below).
+      // and refill its default if it is cleared (wired below).
       return `<label${attrs}>${esc(f.label)}${f.hint ? ` <span class="hint">${esc(f.hint)}</span>` : ""}
       <span class="date-input-row">${inputHtml}<button type="button" class="small today-btn" data-today-btn title="Set to today">Today</button></span></label>`;
     }
@@ -2543,11 +2557,13 @@ function openForm(title, fields, onSubmit, onOpen) {
     `<datalist id="category-list">${knownCategories().map((c) => `<option value="${esc(c)}">`).join("")}</datalist>`;
   const dialog = $("#form-dialog");
   const form = $("#form");
-  // Date fields: cleared/reset -> today (never blank); Today button.
+  // Date fields: cleared/reset -> field default (Add transaction:
+  // picker-derived date; others: today), never blank; Today button
+  // always jumps to the actual today.
   form.querySelectorAll('input[type="date"]').forEach((inp) => {
     const refillToday = () => {
       if (!inp.value) {
-        inp.value = todayISO();
+        inp.value = inp.dataset.refill || todayISO();
         inp.dispatchEvent(new Event("change", {bubbles: true}));
       }
     };
@@ -2591,10 +2607,12 @@ const currencyOptions = () => CURRENCIES.slice();
 
 function txForm(existing, prefillAccountId) {
   // Register's Add passes its account so the form starts on it
-  // (currency follows the account); date stays today, same as
-  // Transactions Add. Saving sets the shared month to the
-  // transaction's month and re-renders, staying in Register.
-  const t = existing || {kind: "expense", date: todayISO(), category: "Other",
+  // (currency follows the account). Every Add entry point defaults
+  // the date from the selected month picker (defaultTxDate); Edit
+  // keeps the transaction's own date. Saving sets the shared month
+  // to the transaction's month and re-renders, staying in Register.
+  const addDefaultDate = existing ? null : defaultTxDate();
+  const t = existing || {kind: "expense", date: addDefaultDate, category: "Other",
     accountId: (accountById(prefillAccountId) && prefillAccountId) ||
       (state.accounts[0] && state.accounts[0].id)};
   const acc = accountById(t.accountId) || state.accounts[0];
@@ -2604,7 +2622,7 @@ function txForm(existing, prefillAccountId) {
     {name: "kind", label: "Type", type: "select", value: t.kind,
      options: ["expense", "income", "transfer"], rowGroup: "type-date"},
     {name: "date", label: "Date", type: "date", value: t.date, required: true,
-     rowGroup: "type-date"},
+     refillValue: addDefaultDate, rowGroup: "type-date"},
     {name: "currency", label: "Currency", type: "select",
      value: enteredCurrency, options: currencyOptions(),
      rowGroup: "currency-amount"},
