@@ -46,9 +46,14 @@ negative when money is owed (derived: opening balance + sum of
   fintech card design, bottom navigation on mobile, spending donut,
   net-worth heroes. Same data layer as the old version.
 - `app.js`, `styles.css` — **old version**, kept intact
-- Switching: the startup page has an **Old version** button next to
-  "Sign in with Google" / "Use local demo instead" (in the old UI it
-  reads **New version**); Settings → Interface has the same switch.
+- Switching: Settings → Interface has an **Old version** button
+  (in the old UI it reads **New version**). Normal startup never
+  shows a sign-in page: with a valid token the app loads Drive
+  directly, without one it redirects to Google immediately (after
+  the biometric gate). The sign-in card ("Sign in with Google" /
+  "Use local demo instead" / Old-New version) only appears with
+  `?manual=1`, after an OAuth error return, or after repeated
+  sign-in/load failure; `?demo=1` enters the local demo directly.
   `?ui=old` / `?ui=new` also work. The choice persists in
   `localStorage` (`met-ui`) so it survives the OAuth redirect; both
   UIs read/write the identical Drive index + monthly files.
@@ -148,7 +153,11 @@ each surface you use.
 - Sign-in is a full-page redirect to Google (no popups, which some
   webviews block); the access token is kept in `sessionStorage` so a
   refresh within the tab does not sign you out. Tokens last about an
-  hour, then the app redirects to Google again.
+  hour, then the app redirects to Google again. There is no
+  sign-in page on normal startup (see Switching above); loop
+  protection counts consecutive auto-redirects/load failures that
+  never produced a loaded app and only then falls back to the
+  sign-in card with an error and retry.
 - Import/Export JSON buttons in Settings work in both modes.
 - Overview **Protected** (on by default): clicking an account opens
   its Account Register; turn Protected off to edit/delete accounts

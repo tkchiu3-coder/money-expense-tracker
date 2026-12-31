@@ -4338,36 +4338,104 @@ for (const id of MONTH_FIELD_IDS) {
   if (window.MetBioLock) await MetBioLock.gate();
   v2WireUiSwitch();
   $("#data-file-name").textContent = CONFIG.DATA_FILE_NAME || "";
-  if (DEMO) { startDemo(); return; }
-  $("#signin-screen").hidden = false;
-  setStatus("Not signed in");
-  // Sign in with Google by default, no popup: redirect token or saved
-  // token, otherwise one automatic full-page redirect to Google.
-  // (GIS silent re-auth still opens a popup, which webviews block.)
-  // Add ?manual=1 to the URL to stay on the sign-in screen instead.
-  const manual = new URLSearchParams(location.search).has("manual");
+  const params = new URLSearchParams(location.search);
+  // Escape hatches only: ?demo=1 enters the local demo, ?manual=1
+  // shows the sign-in card (demo / Old-New version buttons). Normal
+  // startup NEVER shows that card (Chiu, 2026-12-31): a valid token
+  // goes straight to loading Drive, otherwise we redirect to Google
+  // immediately. The card stays hidden in the initial HTML and is
+  // only unhidden here for manual mode, an OAuth error return, or
+  // repeated sign-in/load failure (loop protection).
+  if (DEMO || params.has("demo")) { startDemo(); return; }
+  const manual = params.has("manual");
+
+  const SS_LAST = "met-auto-redirect";
+  const SS_COUNT = "met-auto-redirect-count";
+  const SS_FAIL = "met-load-fail-count";
+  const ssGet = (k) => { try { return Number(sessionStorage.getItem(k) || 0); }
+    catch (e) { return 0; } };
+  const ssSet = (k, v) => { try { sessionStorage.setItem(k, String(v)); }
+    catch (e) { /* ignore */ } };
+  const ssClear = () => { try {
+      sessionStorage.removeItem(SS_LAST);
+      sessionStorage.removeItem(SS_COUNT);
+      sessionStorage.removeItem(SS_FAIL);
+    } catch (e) { /* ignore */ } };
+
+  function showSigninCard(errorMsg) {
+    $("#signin-screen").hidden = false;
+    setStatus("Not signed in");
+    const err = $("#signin-error");
+    if (err) err.textContent = errorMsg || "";
+    $("#demo-btn").onclick = startDemo;
+    $("#signin-btn").onclick = () => {
+      ssClear(); // manual retry resets loop protection
+      setStatus("Redirecting to Google sign-in…");
+      startRedirectAuth();
+    };
+  }
+
+  /* Redirect to Google now. Loop protection is a count of
+     consecutive auto-redirects that never produced a loaded app
+     (reset on success / manual retry), NOT a time guard: the old
+     10-minute guard stranded the user on the sign-in card. */
+  function autoRedirect() {
+    const now = Date.now();
+    let count = ssGet(SS_COUNT);
+    if (now - ssGet(SS_LAST) > 10 * 60 * 1000) count = 0;
+    if (count >= 3) {
+      showSigninCard("Google sign-in did not complete after " +
+        "several tries. Tap Sign in with Google to retry, or " +
+        "use the local demo.");
+      return;
+    }
+    ssSet(SS_COUNT, count + 1);
+    ssSet(SS_LAST, now);
+    setStatus("Redirecting to Google sign-in…");
+    startRedirectAuth();
+  }
+
+  // OAuth error return (e.g. access_denied): show the card with the
+  // error and a retry instead of redirecting straight back (loop).
+  if (location.hash && location.hash.length > 1) {
+    const hash = new URLSearchParams(location.hash.slice(1));
+    const oauthError = hash.get("error");
+    if (oauthError && hash.get("state") === "met-signin") {
+      history.replaceState(null, "", location.pathname + location.search);
+      showSigninCard("Google sign-in failed (" + oauthError +
+        "). Tap Sign in with Google to try again.");
+      return;
+    }
+  }
+
+  if (manual) { showSigninCard(""); return; }
+
+  // Sign in with Google by default, no popup: redirect token or
+  // saved token goes straight to Drive (card stays hidden, only
+  // the loading status shows); no/expired token redirects at once.
   if (handleRedirectToken() || restoreToken()) {
     try {
       setStatus("Signing in with Google…");
       mode = "drive";
       await loadFromDrive();
+      ssClear();
       return;
     } catch (err) {
-      setStatus("Not signed in");
-    }
-  }
-  if (!manual) {
-    const last = Number(sessionStorage.getItem("met-auto-redirect") || 0);
-    if (Date.now() - last > 10 * 60 * 1000) {
-      sessionStorage.setItem("met-auto-redirect", String(Date.now()));
-      setStatus("Redirecting to Google sign-in…");
-      startRedirectAuth();
+      // driveFetch already started a re-auth redirect (401/expiry).
+      if (/redirecting/i.test(err && err.message || "")) return;
+      const fails = ssGet(SS_FAIL) + 1;
+      ssSet(SS_FAIL, fails);
+      if (fails >= 2) {
+        showSigninCard("Could not load from Drive (" +
+          (err && err.message || err) + "). Tap Sign in with " +
+          "Google to retry.");
+        return;
+      }
+      // One automatic retry via fresh Google sign-in.
+      accessToken = null; tokenExpiry = 0;
+      autoRedirect();
       return;
     }
   }
-  $("#demo-btn").onclick = startDemo;
-  $("#signin-btn").onclick = () => {
-    setStatus("Redirecting to Google sign-in…");
-    startRedirectAuth();
-  };
+  autoRedirect();
 })();

@@ -87,6 +87,10 @@
   <button id="conflict-dismiss" type="button">Decide later</button>
 </div>
 
+<!-- Sign-in card: hidden in the initial HTML and never shown on
+     normal startup (valid token -> straight to Drive; no token ->
+     immediate Google redirect). init() only unhides it for
+     ?manual=1, an OAuth error return, or repeated failure. -->
 <section id="signin-screen" hidden>
   <p>Your data lives in JSON files in your Google Drive: an index
      (<code id="data-file-name"></code>) plus one file per month
