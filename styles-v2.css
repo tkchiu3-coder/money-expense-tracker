@@ -1488,3 +1488,7 @@ html.bio-locked #signin-screen, html.bio-locked .banner {
   padding: .7rem .8rem; color: var(--muted);
   font-size: .92rem; font-weight: 400; overflow-wrap: anywhere;
 }
+
+/* Force-reload tap feedback: spin while caches clear + navigate. */
+.icon-btn.spinning .icon-svg { animation: met-spin .8s linear infinite; }
+@keyframes met-spin { to { transform: rotate(360deg); } }

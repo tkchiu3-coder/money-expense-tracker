@@ -1,4 +1,25 @@
 "use strict";
+/* Build marker: must match window.__metBuild in index.html. */
+const MET_BUILD = "2026-12-31.1";
+window.__metAppBuild = MET_BUILD;
+/* Self-heal index/JS version skew (one cached, one fresh — the
+   usual reason force reload "didn't take"): reload once with a
+   fresh cache-bust. Guarded per build pair per session so a
+   not-yet-deployed build can never loop. The hash is preserved
+   here because an OAuth return may carry the token in it. */
+(function healBuildSkew() {
+  if (window.__metBuild === MET_BUILD) return;
+  const pair = String(window.__metBuild) + "->" + MET_BUILD;
+  try {
+    if (sessionStorage.getItem("met-build-heal") === pair) return;
+    sessionStorage.setItem("met-build-heal", pair);
+  } catch (e) { /* storage unavailable: still heal once via _r */ }
+  const url = new URL(location.href);
+  url.searchParams.set("_r", Date.now() + "-" +
+    Math.random().toString(36).slice(2, 8));
+  location.replace(url.toString());
+})();
+
 /* Money Expense Tracker — static GitHub Pages app, Google Drive JSON store.
    Storage (schemaVersion 2, "monthly"): money-expense-tracker-data.json is
    an index (accounts, rates, budgets, recurring, nextTransactionId, and
@@ -3571,21 +3592,54 @@ $("#tabs").addEventListener("click", (e) => {
 /* Header controls: force reload + day/night switch (all views,
    including the sign-in screen — header is outside #app). */
 const LS_THEME = "met-theme";
-function forceReloadUrl(href, now) {
+function forceReloadUrl(href, token) {
   const url = new URL(href);
-  url.searchParams.set("_r", String(now));
+  url.searchParams.set("_r", String(token));
   url.hash = ""; // never carry an OAuth token fragment into a reload
   return url.toString();
 }
-$("#force-reload-btn").onclick = () => {
-  // ?_r=timestamp makes the browser re-fetch index.html, and the
-  // inline script in index.html propagates _r onto styles.css /
-  // config.js / app.js so those bypass cache too. Other params
-  // (e.g. manual=1) are kept; the OAuth redirect_uri is built from
+$("#force-reload-btn").onclick = async (ev) => {
+  // Robust force reload: unique token (timestamp + random, so
+  // rapid taps never reuse a cached URL), remembered in
+  // localStorage by the index.html loader so the OAuth return and
+  // later relaunches keep the fresh asset URLs; Cache Storage and
+  // any service worker cleared defensively; replace() so Back
+  // cannot restore the stale page from bfcache/history. Other
+  // params (ui/manual/demo) are kept; the OAuth redirect_uri is
   // origin + pathname only, so _r cannot break sign-in, and the
-  // saved session token survives in sessionStorage.
-  location.href = forceReloadUrl(location.href, Date.now());
+  // session token survives in sessionStorage. Note this beats
+  // browser/CDN cache, not a build GitHub Pages has not deployed
+  // yet (deploy lag is usually a few minutes after a push).
+  const btn = ev.currentTarget;
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.classList.add("spinning");
+  btn.setAttribute("aria-label", "Reloading");
+  const status = $("#sync-status");
+  if (status) status.textContent = "Reloading\u2026";
+  const token = Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+  try { localStorage.setItem("met-asset-bust", token); } catch (e) {}
+  const cleanup = (async () => {
+    try {
+      if (window.caches) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      if (navigator.serviceWorker) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
+    } catch (e) { /* ignore */ }
+  })();
+  // Never let cleanup block navigation for long.
+  await Promise.race([cleanup,
+    new Promise((r) => setTimeout(r, 800))]);
+  location.replace(forceReloadUrl(location.href, token));
 };
+{ const bi = $("#build-info");
+  if (bi) bi.textContent = "Build " + MET_BUILD; }
 function applyTheme(theme, persist) {
   document.documentElement.dataset.theme = theme;
   document.documentElement.style.colorScheme = theme;
@@ -3616,7 +3670,6 @@ for (const id of ["#ui-switch-btn", "#ui-switch-settings-btn"]) {
     try { localStorage.setItem("met-ui", "new"); } catch (e) { /* ignore */ }
     const url = new URL(location.href);
     url.searchParams.set("ui", "new");
-    url.searchParams.delete("_r");
     url.hash = "";
     location.href = url.toString();
   };

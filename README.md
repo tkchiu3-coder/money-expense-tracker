@@ -1,6 +1,15 @@
 # Money Expense Tracker (GitHub Pages + Google Drive)
 
 Static web app, no build step. GitHub Pages serves the HTML/CSS/JS;
+The header ⟳ button force-reloads past browser/CDN cache: it
+navigates with a unique `?_r=` token that the shell propagates to
+every local asset (CSS/JS/icons/manifest) and remembers in
+localStorage, so the OAuth return (whose redirect_uri cannot carry
+`_r`) and later relaunches keep the fresh asset URLs. A build
+marker shared by index.html and the app JS self-heals any
+index/JS version skew with one guarded reload; Settings shows the
+current build. Force reload cannot beat GitHub Pages deploy lag
+for a just-pushed build (usually a few minutes).
 all data lives in JSON files in the owner's Google Drive, split one
 file per month to minimize data loading (schemaVersion 2, "monthly"):
 

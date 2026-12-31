@@ -54,8 +54,31 @@
   if (meta) meta.content = theme === "dark"
     ? (ui === "new" ? "#13131d" : "#121417")
     : (ui === "new" ? "#f4f4f8" : "#f6f7f9");
+  /* Build marker: must match MET_BUILD in app.js/app-v2.js. If a
+     cached index.html and fresh JS (or vice versa) ever mix, the
+     app detects the mismatch and force-reloads itself once. */
+  window.__metBuild = "2026-12-31.1";
+  /* Cache-bust resolution: an explicit ?_r= wins and is remembered
+     (localStorage) so later loads keep using the fresh asset URLs
+     even when the param is gone — notably the OAuth return, whose
+     redirect_uri cannot carry _r, and home-screen relaunches.
+     Without this, assets fell back to the browser cache (Pages
+     sends max-age=600) and force reload appeared not to work. */
   var bust = params.get("_r");
+  try {
+    if (bust) localStorage.setItem("met-asset-bust", bust);
+    else bust = localStorage.getItem("met-asset-bust");
+  } catch (e) {}
   window.__metAssetQuery = bust ? "?_r=" + encodeURIComponent(bust) : "";
+  if (bust) {
+    /* Bust icons/manifest too (links above this script). */
+    var links = document.querySelectorAll("link[href]");
+    for (var i = 0; i < links.length; i++) {
+      var href = links[i].getAttribute("href");
+      if (href && !/^(https?:)?\/\//.test(href) && href.indexOf("?") < 0)
+        links[i].setAttribute("href", href + window.__metAssetQuery);
+    }
+  }
   document.write('<link rel="stylesheet" href="' +
     (ui === "new" ? "styles-v2.css" : "styles.css") +
     window.__metAssetQuery + '">');
@@ -273,6 +296,7 @@
     <p class="hint">Switch between the new design and the old version.
       Both use the same Google Drive data; the choice is remembered
       on this device.</p>
+    <p class="hint" id="build-info"></p>
   </section>
 </main>
 
@@ -320,6 +344,12 @@
 </dialog>
 
 <script>
+/* Bust body images (biometric lock icon) like every other asset. */
+if (window.__metAssetQuery) {
+  document.querySelectorAll("img.bio-lock-icon").forEach(function (img) {
+    img.src = img.getAttribute("src") + window.__metAssetQuery;
+  });
+}
 /* Carry the force-reload cache-bust param onto the JS assets too. */
 document.write('<script src="config.js' + window.__metAssetQuery + '"><\/script>');
 /* Biometric lock (shared by both UIs): must load before the app so
