@@ -531,12 +531,12 @@ html.bio-locked header, html.bio-locked main,
 html.bio-locked #signin-screen, html.bio-locked .banner {
   visibility: hidden;
 }
-#bio-lock {
+#bio-lock, #bio-setup {
   position: fixed; inset: 0; z-index: 100;
   display: flex; align-items: center; justify-content: center;
   padding: 1rem; background: var(--bg);
 }
-#bio-lock[hidden] { display: none; }
+#bio-lock[hidden], #bio-setup[hidden] { display: none; }
 .bio-lock-card {
   background: var(--card); color: var(--text);
   border: 1px solid var(--border); border-radius: 16px;
@@ -549,3 +549,8 @@ html.bio-locked #signin-screen, html.bio-locked .banner {
 .bio-lock-card p { margin: 0; color: var(--muted); }
 .bio-lock-card button { width: 100%; min-height: var(--control-h, 48px); }
 .bio-lock-card .hint { font-size: .85rem; }
+.bio-lock-card button.bio-setup-never {
+  width: auto; min-height: 40px; padding: 0 .75rem;
+  background: none; border: none; color: var(--muted);
+  font-size: .9rem; text-decoration: underline;
+}

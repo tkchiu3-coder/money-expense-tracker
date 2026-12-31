@@ -13,16 +13,27 @@
    Behaviour (Chiu, 2026-12-31): unlock on every app open.
    - gate() is awaited at the top of init() in both UIs, before any
      data renders and before the automatic Google redirect.
-   - Returning from the Google OAuth redirect does not double-lock:
-     startRedirectAuth() marks a short-lived session marker and the
-     return (access_token in the fragment) skips the gate once.
-   - Resuming after being hidden >15s re-locks; a brief app switch
-     does not.
+   - If the lock is NOT set up on this surface and a platform
+     authenticator is available, startup asks to set it up
+     (Enable / Not now / Don't ask again). "Not now" asks again
+     next startup; "Don't ask again" is remembered locally and
+     Settings can still enable it later (enabling clears it).
+   - If the lock IS set up, startup automatically invokes the
+     passkey prompt (Face ID / Touch ID without tapping first).
+     Some browsers/surfaces block WebAuthn without a user gesture;
+     then the lock screen simply waits for one tap on Unlock.
+   - Returning from the Google OAuth redirect does not double-lock
+     and does not show the setup prompt: startRedirectAuth() marks
+     a short-lived session marker and the return (access_token in
+     the fragment) skips the gate once.
+   - Resuming after being hidden >15s re-locks (auto-invoking the
+     passkey again); a brief app switch does not.
    - Fallback: "Sign in with Google instead" clears the session and
      disables the lock on this device, then does a full Google
      sign-in; re-enable in Settings afterwards. */
 (function () {
   const LS_KEY = "met-bio-lock";
+  const LS_DONT_ASK = "met-bio-lock-dont-ask";
   const SS_OAUTH = "met-bio-oauth-until";
   const RESUME_LOCK_MS = 15000;
   const OAUTH_WINDOW_MS = 10 * 60 * 1000;
@@ -43,6 +54,16 @@
     } catch (e) { /* ignore */ }
   }
   const enabled = () => !!load();
+  function dontAsk() {
+    try { return localStorage.getItem(LS_DONT_ASK) === "1"; }
+    catch (e) { return false; }
+  }
+  function setDontAsk(v) {
+    try {
+      if (v) localStorage.setItem(LS_DONT_ASK, "1");
+      else localStorage.removeItem(LS_DONT_ASK);
+    } catch (e) { /* ignore */ }
+  }
 
   function b64urlEncode(buf) {
     const bytes = new Uint8Array(buf);
@@ -150,6 +171,48 @@
     if (err) err.textContent = msg;
   }
 
+  /* One unlock attempt. Auto attempts (startup/resume, no tap yet)
+     fail quietly to the Unlock button: browsers that require a
+     user gesture for WebAuthn reject immediately, and that is not
+     an error worth scaring the user with. Manual attempts report. */
+  let unlocking = false;
+  async function attemptUnlock(auto) {
+    if (unlocking || !locked) return;
+    unlocking = true;
+    const btn = $("#bio-unlock-btn");
+    if (btn) btn.disabled = true;
+    try {
+      await verify();
+      hideLock();
+    } catch (e) {
+      if (!auto) lockError("Unlock failed or cancelled. Try " +
+        "again, or sign in with Google instead.");
+      else lockError("");
+      if (btn) btn.focus({preventScroll: true});
+    } finally {
+      unlocking = false;
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  /* ---- startup setup prompt ---- */
+  let setupResolve = null;
+  function showSetup() {
+    document.documentElement.classList.add("bio-locked");
+    const el = $("#bio-setup");
+    if (el) el.hidden = false;
+    const err = $("#bio-setup-error");
+    if (err) err.textContent = "";
+    const btn = $("#bio-setup-enable-btn");
+    if (btn) btn.focus({preventScroll: true});
+  }
+  function hideSetup() {
+    document.documentElement.classList.remove("bio-locked");
+    const el = $("#bio-setup");
+    if (el) el.hidden = true;
+    if (setupResolve) { const r = setupResolve; setupResolve = null; r(); }
+  }
+
   function oauthReturn() {
     let until = 0;
     try { until = Number(sessionStorage.getItem(SS_OAUTH) || 0); }
@@ -174,20 +237,42 @@
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) { hiddenAt = Date.now(); return; }
       if (!enabled() || locked || !hiddenAt) return;
-      if (Date.now() - hiddenAt > RESUME_LOCK_MS) showLock();
+      if (Date.now() - hiddenAt > RESUME_LOCK_MS) {
+        showLock();
+        attemptUnlock(true); // auto passkey prompt on resume too
+      }
       hiddenAt = 0;
     });
   }
 
-  /* Awaited by init() before anything renders or redirects. Resolves
-     immediately when the lock is off or this load is the OAuth
-     return; otherwise shows the overlay and resolves on unlock.
-     Demo mode is gated too (fallback below still works). */
-  function gate() {
+  /* Awaited by init() before anything renders or redirects.
+     - OAuth return leg: resolves at once (no lock, no setup ask).
+     - Lock on: shows the overlay and auto-invokes the passkey;
+       resolves on unlock (button fallback if auto is blocked).
+     - Lock off, supported, not "don't ask": asks to set up first;
+       resolves on Enable (registered = verified, straight in),
+       Not now (asks again next startup) or Don't ask again.
+     - Unsupported / no platform authenticator: resolves silently.
+     Demo mode is gated the same way. */
+  async function gate() {
     wireResumeLock();
-    if (!enabled() || oauthReturn()) return Promise.resolve();
-    showLock();
-    return new Promise((resolve) => { gateResolve = resolve; });
+    if (oauthReturn()) return;
+    if (enabled()) {
+      showLock();
+      const done = new Promise((resolve) => { gateResolve = resolve; });
+      attemptUnlock(true);
+      return done;
+    }
+    if (dontAsk() || !supported()) return;
+    /* Hide the startup screen while checking, so nothing flashes
+       behind the prompt. */
+    document.documentElement.classList.add("bio-locked");
+    if (!(await platformAvailable())) {
+      document.documentElement.classList.remove("bio-locked");
+      return;
+    }
+    showSetup();
+    return new Promise((resolve) => { setupResolve = resolve; });
   }
 
   function googleRedirect() {
@@ -210,15 +295,28 @@
 
   function wireOverlay() {
     const unlockBtn = $("#bio-unlock-btn");
-    if (unlockBtn) unlockBtn.onclick = async () => {
-      unlockBtn.disabled = true;
+    if (unlockBtn) unlockBtn.onclick = () => attemptUnlock(false);
+    const enableBtn = $("#bio-setup-enable-btn");
+    if (enableBtn) enableBtn.onclick = async () => {
+      enableBtn.disabled = true;
       try {
-        await verify();
-        hideLock();
+        const credentialId = await createCredential();
+        save({enabled: true, credentialId});
+        setDontAsk(false);
+        refreshToggle();
+        hideSetup(); // just registered = verified; straight in
       } catch (e) {
-        lockError("Unlock failed or cancelled. Try again, or sign " +
-          "in with Google instead.");
-      } finally { unlockBtn.disabled = false; }
+        const err = $("#bio-setup-error");
+        if (err) err.textContent = "Setup was cancelled or " +
+          "failed. You can try again, or continue without it.";
+      } finally { enableBtn.disabled = false; }
+    };
+    const laterBtn = $("#bio-setup-later-btn");
+    if (laterBtn) laterBtn.onclick = () => hideSetup();
+    const neverBtn = $("#bio-setup-never-btn");
+    if (neverBtn) neverBtn.onclick = () => {
+      setDontAsk(true);
+      hideSetup();
     };
     const fb = $("#bio-fallback-btn");
     if (fb) fb.onclick = () => {
@@ -228,6 +326,7 @@
         "Settings.");
       if (!ok) return;
       save(null);
+      setDontAsk(true); // don't nag at startup after a bypass
       try {
         sessionStorage.clear();
         localStorage.removeItem("met-signed-in");
@@ -259,10 +358,11 @@
     }
     toggle.disabled = false;
     setStatus(enabled()
-      ? "On: Face ID / Touch ID is required every time the app " +
-        "opens on this device."
-      : "Off. Turn on to require Face ID / Touch ID every time " +
-        "the app opens on this device. Each device/browser (Safari " +
+      ? "On: Face ID / Touch ID is asked automatically every " +
+        "time the app opens on this device."
+      : "Off. The app asks at startup whether to set it up" +
+        (dontAsk() ? " (you chose not to be asked)" : "") +
+        "; turn it on here any time. Each device/browser (Safari " +
         "vs home-screen app) is set up separately.");
   }
   function wireSettings() {
@@ -274,11 +374,13 @@
         if (toggle.checked) {
           const credentialId = await createCredential();
           save({enabled: true, credentialId});
-          setStatus("On: Face ID / Touch ID is required every " +
-            "time the app opens on this device.");
+          setDontAsk(false);
+          setStatus("On: Face ID / Touch ID is asked " +
+            "automatically every time the app opens on this device.");
         } else {
           await verify(); // confirm biometrics before disabling
           save(null);
+          setDontAsk(true); // explicit off: no startup nagging
           setStatus("Off.");
         }
       } catch (e) {
@@ -298,6 +400,7 @@
 
   window.MetBioLock = {
     gate, markOAuthPending, enabled,
-    _test: {b64urlEncode, b64urlDecode, uvFlag, assertionOk, load}
+    _test: {b64urlEncode, b64urlDecode, uvFlag, assertionOk, load,
+      dontAsk}
   };
 })();

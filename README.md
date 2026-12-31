@@ -101,16 +101,24 @@ negative when money is owed (derived: opening balance + sum of
 
 ## Biometric lock (optional, per device)
 
-Settings → Security → **Biometric lock** registers a platform
-passkey (Face ID / Touch ID / Windows Hello) for this origin via
-WebAuthn. Once on, every app open requires biometric unlock before
-any data renders or the Google redirect runs; resuming after the app
-was hidden for more than ~15 seconds re-locks. Returning from the
-Google sign-in redirect does not ask twice. Turning it off in
-Settings requires biometric confirmation first. If biometrics fail,
-**Sign in with Google instead** on the lock screen clears the
-session, turns the lock off on that device, and does a full Google
-sign-in (re-enable in Settings afterwards).
+At startup, if the lock is not set up on this surface and a
+platform authenticator is available, the app asks whether to set
+it up (**Enable** / **Not now** — asked again next startup /
+**Don't ask again** — remembered locally; Settings → Security →
+**Biometric lock** can still enable it later). Enabling registers
+a platform passkey (Face ID / Touch ID / Windows Hello) for this
+origin via WebAuthn. Once on, every app open automatically invokes
+the passkey prompt before any data renders or the Google redirect
+runs — no tap needed where the browser allows WebAuthn without a
+user gesture; where it does not (some Safari surfaces), the lock
+screen waits for one tap on **Unlock**. Resuming after the app was
+hidden for more than ~15 seconds re-locks the same way. Returning
+from the Google sign-in redirect does not ask twice and does not
+show the setup prompt. Turning it off in Settings requires
+biometric confirmation first (and stops the startup prompt). If
+biometrics fail, **Sign in with Google instead** on the lock
+screen clears the session, turns the lock off on that device, and
+does a full Google sign-in (re-enable in Settings afterwards).
 
 Honest limits: this is a **client-side gate only** — there is no
 server verifying the WebAuthn assertion, so it stops casual access
