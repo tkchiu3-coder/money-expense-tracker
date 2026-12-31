@@ -1,6 +1,6 @@
 "use strict";
 /* Build marker: must match window.__metBuild in index.html. */
-const MET_BUILD = "2026-12-31.4";
+const MET_BUILD = "2026-12-31.5";
 window.__metAppBuild = MET_BUILD;
 /* Self-heal index/JS version skew (one cached, one fresh — the
    usual reason force reload "didn't take"): reload once with a
@@ -34,6 +34,15 @@ const CATEGORIES = ["Food & drink","Groceries","Transport","Housing","Utilities"
   "Shopping","Entertainment","Health","Education","Travel","Insurance",
   "Salary","Interest","Transfer","Card payment","Reconciliation","Other"];
 const CONFIG = window.APP_CONFIG || {};
+/* App identity (config.js): one Drive folder + file prefix per
+   app, so sibling apps built from the same template never mix
+   files. Defaults keep older config.js working. */
+const APP_ID = CONFIG.APP_ID || "money-expense-tracker";
+const APP_NAME = CONFIG.APP_NAME || "Money Expense Tracker";
+const DRIVE_FOLDER_NAME = CONFIG.DRIVE_FOLDER_NAME || APP_NAME;
+const FILE_PREFIX = CONFIG.FILE_PREFIX || APP_ID;
+const DATA_FILE_NAME = DATA_FILE_NAME ||
+  FILE_PREFIX + "-data.json";
 const DEMO = !CONFIG.GOOGLE_CLIENT_ID;
 const LS_DATA = "met-demo-data";
 const LS_FILE_ID = "met-drive-file-id";
@@ -69,7 +78,8 @@ let dirtyMonths = new Set(); // months with unsaved changes
 let indexDirty = false;
 let mode = DEMO ? "demo" : "drive";
 let driveFileId = localStorage.getItem(LS_FILE_ID) || null;
-let driveMeta = null;      // index file {modifiedTime, version} as loaded/saved
+let driveMeta = null;
+let driveFolderId = null; // app folder in Drive (see ensureDriveFolder)      // index file {modifiedTime, version} as loaded/saved
 let accessToken = null;
 let tokenExpiry = 0;
 let pendingSave = null;
@@ -458,7 +468,7 @@ const setStatus = (msg) => { $("#sync-status").textContent = msg; };
 /* monthly-storage:start (pure helpers, unit-tested under node) */
 
 const monthKeyOf = (dateStr) => String(dateStr).slice(0, 7);
-const monthFileName = (mk) => "money-expense-tracker-" + mk + ".json";
+const monthFileName = (mk) => FILE_PREFIX + "-" + mk + ".json";
 const isMonthKey = (mk) => /^\d{4}-\d{2}$/.test(String(mk || ""));
 
 /* Base-currency cents for a transaction. Prefers the stored base amount
@@ -981,11 +991,163 @@ async function findFileByName(name) {
   const q = encodeURIComponent(
     "name = '" + name.replace(/'/g, "\\'") + "' and trashed = false");
   const resp = await driveFetch(
-    DRIVE_API + "/files?q=" + q + "&fields=files(id,name,modifiedTime,version)");
+    DRIVE_API + "/files?q=" + q +
+    "&fields=files(id,name,modifiedTime,version,parents,appProperties)");
   const data = await resp.json();
-  return (data.files || [])[0] || null;
+  const files = data.files || [];
+  // Prefer this app's file inside its folder, then any file tagged
+  // with this appId, then the first match (legacy root layout).
+  return files.find((f) => driveFolderId &&
+      (f.parents || []).includes(driveFolderId)) ||
+    files.find((f) => f.appProperties &&
+      f.appProperties.appId === APP_ID) ||
+    files[0] || null;
 }
-const findDataFile = () => findFileByName(CONFIG.DATA_FILE_NAME);
+
+/* ---------------- Drive app folder ----------------
+   One folder per app ("Money Expense Tracker") holds the index and
+   every month file, tagged appProperties {appId} so sibling apps
+   from the same template stay separate. drive.file only exposes
+   files/folders this app created (or that were opened with it), so
+   discovery searches by appProperties first, then by folder name,
+   and creates the folder when neither is visible. The index stores
+   driveFolderId; reads are by fileId, so location never affects
+   loading — the folder is organisation + isolation only. */
+const FOLDER_MIME = "application/vnd.google-apps.folder";
+async function searchDriveFiles(query) {
+  const resp = await driveFetch(DRIVE_API + "/files?q=" +
+    encodeURIComponent(query) +
+    "&fields=files(id,name,modifiedTime,version,parents,appProperties)");
+  const data = await resp.json();
+  return data.files || [];
+}
+async function ensureDriveFolder() {
+  if (driveFolderId) return driveFolderId;
+  if (state && state.driveFolderId) {
+    try {
+      const meta = await fetchMeta(state.driveFolderId);
+      if (meta && meta.id) { driveFolderId = meta.id; return driveFolderId; }
+    } catch (e) { /* stale id: fall through to search/create */ }
+  }
+  let folder = null;
+  try {
+    const tagged = await searchDriveFiles(
+      "mimeType = '" + FOLDER_MIME + "' and trashed = false and " +
+      "appProperties has { key='appId' and value='" + APP_ID + "' }");
+    folder = tagged[0] || null;
+    if (!folder) {
+      const named = await searchDriveFiles(
+        "mimeType = '" + FOLDER_MIME + "' and trashed = false and " +
+        "name = '" + DRIVE_FOLDER_NAME.replace(/'/g, "\\'") + "'");
+      folder = named[0] || null;
+    }
+  } catch (e) { /* search failed: try create below */ }
+  if (!folder) {
+    const resp = await driveFetch(DRIVE_API + "/files?fields=id,name", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({name: DRIVE_FOLDER_NAME, mimeType: FOLDER_MIME,
+        appProperties: {appId: APP_ID}})});
+    folder = await resp.json();
+  } else if (!folder.appProperties ||
+      folder.appProperties.appId !== APP_ID) {
+    // Adopt a same-named folder: tag it so future loads find it by id.
+    try {
+      await driveFetch(DRIVE_API + "/files/" + folder.id, {
+        method: "PATCH",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({appProperties: {appId: APP_ID}})});
+    } catch (e) { /* tagging is best-effort */ }
+  }
+  driveFolderId = folder.id;
+  return driveFolderId;
+}
+/* Move one file into the app folder (idempotent: already there =
+   skipped). Returns "moved" | "skipped" | "failed". */
+async function moveFileToFolder(fileId) {
+  const meta = await fetchMeta(fileId);
+  const parents = meta.parents || [];
+  if (parents.includes(driveFolderId)) return "skipped";
+  const params = new URLSearchParams({
+    addParents: driveFolderId,
+    fields: "id,modifiedTime,version,parents"});
+  if (parents.length) params.set("removeParents", parents.join(","));
+  const resp = await driveFetch(
+    DRIVE_API + "/files/" + fileId + "?" + params, {
+      method: "PATCH",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({appProperties: {appId: APP_ID}})});
+  const moved = await resp.json();
+  // Moving bumps version; refresh cached baselines so our own move
+  // is not later reported as an external change.
+  if (fileId === driveFileId) driveMeta = moved;
+  for (const cached of monthCache.values())
+    if (cached.fileId === fileId) cached.meta = moved;
+  return "moved";
+}
+/* One-time move of index + month files from Drive root into the app
+   folder, in batches with progress. Resumable: files already in the
+   folder are skipped, cancel/interruption resumes next load, and
+   inaccessible (needsRefill) files are skipped gracefully — repair
+   recreates those inside the folder. Reads by fileId work at every
+   intermediate state. */
+async function runFolderMigration() {
+  if (mode !== "drive" || !state || state.folderMigrationDone) return;
+  try { await ensureDriveFolder(); }
+  catch (e) {
+    setStatus("Drive folder unavailable (" + e.message +
+      ") — files stay where they are; will retry next open.");
+    return;
+  }
+  state.driveFolderId = driveFolderId;
+  const targets = [];
+  if (driveFileId) targets.push(driveFileId);
+  for (const mk of Object.keys(state.months || {}).sort()) {
+    const entry = state.months[mk];
+    if (entry && entry.fileId && entry.fileId !== driveFileId)
+      targets.push(entry.fileId);
+  }
+  const overlay = catProgressOverlay(
+    "Moving files into Drive folder \u201c" + DRIVE_FOLDER_NAME + "\u201d\u2026",
+    "file(s)");
+  let done = 0, failed = 0, indexFailed = false;
+  try {
+    for (let i = 0; i < targets.length; i += 8) {
+      if (catRewriteCancel) {
+        indexDirty = true;
+        try { await saveToDrive(); } catch (e) { /* resume next load */ }
+        setStatus("Folder move paused at " + done + "/" + targets.length +
+          " files \u2014 it resumes next time you open the app.");
+        return;
+      }
+      for (const fileId of targets.slice(i, i + 8)) {
+        try { await moveFileToFolder(fileId); }
+        catch (e) {
+          failed++;
+          if (fileId === driveFileId) indexFailed = true;
+        }
+        done++;
+      }
+      overlay.update(done, targets.length, "Moved");
+    }
+  } finally { overlay.close(); }
+  if (indexFailed) {
+    indexDirty = true;
+    try { await saveToDrive(); } catch (e) { /* resume next load */ }
+    setStatus("Folder move could not move the index \u2014 " +
+      "it will retry next time you open the app.");
+    return;
+  }
+  state.folderMigrationDone = true;
+  if (failed) state.folderMigrationSkipped = failed;
+  indexDirty = true;
+  try { await saveToDrive(); } catch (e) { /* retried on next save */ }
+  setStatus("Drive files are in folder \u201c" + DRIVE_FOLDER_NAME + "\u201d" +
+    (failed ? " (" + failed + " inaccessible file(s) skipped; " +
+      "Repair recreates those in the folder)" : "") + ".");
+  renderAll();
+}
+const findDataFile = () => findFileByName(DATA_FILE_NAME);
 
 async function downloadJsonFile(fileId) {
   const resp = await driveFetch(DRIVE_API + "/files/" + fileId + "?alt=media");
@@ -993,10 +1155,15 @@ async function downloadJsonFile(fileId) {
 }
 
 async function createDriveFile(name, content) {
+  if (!driveFolderId) {
+    try { await ensureDriveFolder(); } catch (e) { /* root fallback */ }
+  }
   const boundary = "met-" + Math.random().toString(36).slice(2);
   const body =
     "--" + boundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" +
-    JSON.stringify({name, mimeType: "application/json"}) +
+    JSON.stringify({name, mimeType: "application/json",
+      ...(driveFolderId ? {parents: [driveFolderId]} : {}),
+      appProperties: {appId: APP_ID}}) +
     "\r\n--" + boundary + "\r\nContent-Type: application/json\r\n\r\n" +
     JSON.stringify(content, null, 2) +
     "\r\n--" + boundary + "--";
@@ -1029,7 +1196,8 @@ async function completeMeta(meta) {
 
 async function fetchMeta(fileId) {
   const resp = await driveFetch(
-    DRIVE_API + "/files/" + fileId + "?fields=id,modifiedTime,version");
+    DRIVE_API + "/files/" + fileId +
+      "?fields=id,modifiedTime,version,parents,appProperties");
   return resp.json();
 }
 
@@ -1063,6 +1231,7 @@ function canMergeIndex(base, local, remote, dirtyMonthKeys) {
     for (const mk of dirtyMonthKeys) delete (c.months || {})[mk];
     delete c.nextTransactionId; delete c.categories;
     delete c.nextCategoryId; delete c.categoryMigrationDone;
+    delete c.driveFolderId; delete c.folderMigrationDone;
     return JSON.stringify(c);
   };
   if (clean(local) !== clean(base)) return false;
@@ -1414,9 +1583,12 @@ async function loadFromDrive() {
   indexDirty = false;
   const file = await findDataFile();
   if (!file) {
-    setStatus("First sign-in: creating " + CONFIG.DATA_FILE_NAME + " in Drive…");
+    setStatus("First sign-in: creating " + DATA_FILE_NAME + " in Drive…");
     state = normalizeIndex(splitCombinedData(EMPTY_DATA).index);
-    const created = await createDriveFile(CONFIG.DATA_FILE_NAME, state);
+    try { await ensureDriveFolder(); } catch (e) { /* root fallback */ }
+    state.driveFolderId = driveFolderId;
+    state.folderMigrationDone = true;
+    const created = await createDriveFile(DATA_FILE_NAME, state);
     driveFileId = created.id;
     driveMeta = created;
   } else {
@@ -1475,6 +1647,7 @@ async function loadFromDrive() {
     renderAll();
     try { await saveToDrive(); } catch (e) { /* retried on next save */ }
   }
+  await runFolderMigration();
   ensureCurrentAndNextMonthFiles();
 }
 
@@ -2371,8 +2544,9 @@ function renderSettings() {
   const monthCount = Object.keys(state.months).length;
   $("#storage-info").textContent = mode === "demo"
     ? "Demo mode: data in this browser's localStorage only."
-    : "Drive: index " + CONFIG.DATA_FILE_NAME + " + " + monthCount +
-      " month file(s) (money-expense-tracker-YYYY-MM.json), loaded on demand" +
+    : "Drive folder \u201c" + DRIVE_FOLDER_NAME + "\u201d: index " +
+      DATA_FILE_NAME + " + " + monthCount +
+      " month file(s) (" + FILE_PREFIX + "-YYYY-MM.json), loaded on demand" +
       (driveMeta ? " · index version " + driveMeta.version : "");
   $("#reload-btn").disabled = mode === "demo";
   renderCategorySettings();
@@ -2386,7 +2560,7 @@ function renderSettings() {
    month file, in batches with progress; dual-read keeps the app
    correct if it is cancelled/interrupted and it resumes next load. */
 let catRewriteCancel = false;
-function catProgressOverlay(title) {
+function catProgressOverlay(title, unit) {
   let el = $("#cat-progress-overlay");
   if (!el) {
     el = document.createElement("div");
@@ -2415,7 +2589,7 @@ function catProgressOverlay(title) {
   return {
     update(done, total, label) {
       el.querySelector(".cat-progress-text").textContent =
-        label + " " + done + " / " + total + " month(s)";
+        label + " " + done + " / " + total + " " + (unit || "month(s)");
       el.querySelector(".cat-progress-fill").style.width =
         (total ? Math.round(done / total * 100) : 100) + "%";
     },
@@ -4471,7 +4645,7 @@ $("#export-btn").onclick = async () => {
     null, 2)], {type: "application/json"});
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = "money-expense-tracker-export.json";
+  a.download = FILE_PREFIX + "-export.json";
   a.click();
   URL.revokeObjectURL(a.href);
   setStatus("Exported all months");
@@ -4613,7 +4787,11 @@ for (const id of MONTH_FIELD_IDS) {
   // Biometric lock first: no data renders and no Google redirect
   // happens until Face ID / Touch ID unlock (bio-lock.js).
   if (window.MetBioLock) await MetBioLock.gate();
-  $("#data-file-name").textContent = CONFIG.DATA_FILE_NAME || "";
+  $("#data-file-name").textContent = DATA_FILE_NAME || "";
+  const folderEl = $("#drive-folder-name");
+  if (folderEl) folderEl.textContent = DRIVE_FOLDER_NAME;
+  const patternEl = $("#month-file-pattern");
+  if (patternEl) patternEl.textContent = FILE_PREFIX + "-YYYY-MM.json";
   const params = new URLSearchParams(location.search);
   // Escape hatches only: ?demo=1 enters the local demo, ?manual=1
   // shows the sign-in card (demo / Old-New version buttons). Normal

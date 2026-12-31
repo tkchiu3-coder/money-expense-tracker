@@ -10,9 +10,22 @@ marker shared by index.html and the app JS self-heals any
 index/JS version skew with one guarded reload; Settings shows the
 current build. Force reload cannot beat GitHub Pages deploy lag
 for a just-pushed build (usually a few minutes).
-all data lives in JSON files in the owner's Google Drive, split one
+all data lives in JSON files in a **Money Expense Tracker** folder in
+the owner's Google Drive (one folder per app; folder and files are
+tagged `appProperties {appId: "money-expense-tracker"}`), split one
 file per month to minimize data loading (schemaVersion 3, "monthly";
-schemaVersion 2 data is dual-read and migrated in-app, see Categories):
+schemaVersion 2 data is dual-read and migrated in-app, see Categories).
+App identity lives in `config.js` (`APP_ID`, `APP_NAME`,
+`DRIVE_FOLDER_NAME`, `FILE_PREFIX`); a reusable starter extracted
+from this app is kept locally at
+`~/workspace/projects/portable-app-template/` (not in this repo).
+Older installs kept the JSON files at Drive root: on first load after
+upgrading, the app finds/creates its folder and moves the index and
+every month file into it in batches with progress (cancel resumes
+next load; inaccessible `needsRefill` files are skipped and Repair
+recreates those in the folder). The index records `driveFolderId`
+and `folderMigrationDone`; reads are by `fileId`, so location never
+affects loading.
 
 - `money-expense-tracker-data.json` — the **index**: `baseCurrency`,
   `accounts`, `exchangeRates`, `budgets`, `recurring`,
@@ -109,7 +122,9 @@ negative when money is owed (derived: opening balance + sum of
   UIs read/write the identical Drive index + monthly files.
 - `bio-lock.js` — optional biometric lock (Face ID / Touch ID /
   Windows Hello via WebAuthn), shared by both UIs; see below
-- `config.js` — set `GOOGLE_CLIENT_ID` here (empty = local demo mode)
+- `config.js` — app identity (`APP_ID`, `APP_NAME`,
+  `DRIVE_FOLDER_NAME`, `FILE_PREFIX`) and `GOOGLE_CLIENT_ID`
+  (empty = local demo mode)
 - `manifest.webmanifest`, `apple-touch-icon.png`, `icon-192.png`,
   `icon-512.png`, `icon-maskable-512.png`, `favicon.svg`,
   `favicon-32.png`, `favicon-16.png` — installable web-app icon
@@ -273,11 +288,16 @@ preserved. So:
   entry, and confirm aggregates still match the refilled records.
   The old inaccessible files are left in Drive untouched (the app
   cannot see/delete them); the user may delete the duplicates by hand
-  once refill is confirmed.
+  once refill is confirmed. Repaired/new month files are created
+  inside the app folder with the `appId` tag.
 
 ### How Muse (or another client) inserts a transaction
 
-1. Read the index `money-expense-tracker-data.json`. Note
+1. Read the index `money-expense-tracker-data.json` (in the
+   **Money Expense Tracker** Drive folder; `driveFolderId` in the
+   index, files tagged `appProperties {appId:
+   "money-expense-tracker"}` — use the folder/prefix from
+   `config.js`, never Drive root, for anything new). Note
    `nextTransactionId`, the accounts, and the target month's entry.
 2. The target month must already have an app-created/repaired file in
    the index (current/next month are pre-created on app load). If it
