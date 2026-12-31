@@ -68,8 +68,14 @@ in batches with progress), **Delete** works only when unused, and
 **Add category** creates one (`Parent:Child` for a subcategory).
 Duplicate names are rejected case-insensitively.
 
+The built-in starter categories (Food & drink, Card payment, …)
+only seed a brand-new empty dataset/demo; they are never merged
+into real data. On load, unused starter-named categories left in
+the index by older builds are removed automatically (a starter
+name actually used in the data, e.g. Utilities, is kept).
+
 Upgrading schemaVersion 2 data: on first load the app assigns ids
-to every category (index list, aggregate keys, built-ins), then
+to every category (index list and aggregate keys), then
 rewrites each month file in batches with a progress overlay,
 converting legacy `category` name strings to `categoryId` and
 refreshing aggregates (month file first, then index, per batch).

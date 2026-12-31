@@ -1,6 +1,6 @@
 "use strict";
 /* Build marker: must match window.__metBuild in index.html. */
-const MET_BUILD = "2026-12-31.3";
+const MET_BUILD = "2026-12-31.4";
 window.__metAppBuild = MET_BUILD;
 /* Self-heal index/JS version skew (one cached, one fresh — the
    usual reason force reload "didn't take"): reload once with a
@@ -339,11 +339,70 @@ function categoryKeyIdIn(holder, key) {
       categoryNameByIdIn(holder, Number(key))) return Number(key);
   return ensureCategoryIn(holder, categoryKeyNameIn(holder, key));
 }
+
+/* Built-in starter categories (CATEGORIES) only seed a brand-new
+   empty dataset / demo. Once real categories exist they are never
+   merged in — a legacy import must show exactly its own categories,
+   not app-invented ones like "Card payment". */
+function maybeSeedBuiltinCategories(holder, builtinNames, hasExistingData) {
+  if (hasExistingData || (holder.categories || []).length) return false;
+  for (const name of builtinNames || []) ensureCategoryIn(holder, name);
+  return true;
+}
+/* One-time cleanup (idempotent): drop index categories whose name is
+   a built-in starter but which nothing uses — these were seeded by
+   older builds / the category-ID migration, not present in the
+   source data. A built-in name that IS used (e.g. "Utilities" in a
+   legacy import), has subcategories, or is referenced by a budget/
+   recurring item is kept. Deferred (returns 0) until every month
+   with transactions has categoryTxCounts, so income-only usage is
+   never mistaken for unused; also a no-op on an empty dataset so a
+   fresh account/demo keeps its starter list. Returns count removed.
+   Note: a deliberately added but still-unused built-in-named
+   category is indistinguishable from a seeded one and is removed;
+   it can simply be re-added in Settings > Categories. */
+function pruneUnusedBuiltinCategoriesIn(s, builtinNames) {
+  const months = Object.values(s.months || {});
+  if (!months.some((e) => (e.count || 0) > 0)) return 0;
+  if (months.some((e) => (e.count || 0) > 0 && !e.categoryTxCounts))
+    return 0;
+  const builtins = new Set((builtinNames || [])
+    .map((n) => cleanCategoryName(n).toLowerCase()));
+  const usedIds = new Set(), usedNames = new Set();
+  const markKey = (key) => {
+    if (/^\d+$/.test(String(key))) usedIds.add(Number(key));
+    else usedNames.add(cleanCategoryName(key).toLowerCase());
+  };
+  for (const entry of months) {
+    for (const [key, v] of Object.entries(entry.categoryTxCounts || {}))
+      if (v > 0) markKey(key);
+    // Expense key presence counts as use even if the total nets to 0.
+    for (const key of Object.keys(entry.categoryExpenseBaseCents || {}))
+      markKey(key);
+  }
+  for (const rec of [...(s.budgets || []), ...(s.recurring || [])]) {
+    if (rec.categoryId != null && rec.categoryId !== "")
+      usedIds.add(Number(rec.categoryId));
+    else if (rec.category)
+      usedNames.add(cleanCategoryName(rec.category).toLowerCase());
+  }
+  const cats = s.categories || [];
+  const isUsed = (c) => usedIds.has(c.id) ||
+    usedNames.has(c.name.toLowerCase()) ||
+    cats.some((x) => x.name.startsWith(c.name + ":")) ||
+    [...usedNames].some((n) => n.startsWith(c.name.toLowerCase() + ":"));
+  const before = cats.length;
+  s.categories = cats.filter((c) =>
+    !(builtins.has(c.name.toLowerCase()) && !isUsed(c)));
+  return before - s.categories.length;
+}
 /* categories:end */
 
-/* Category list for pickers/filter/settings: built-ins are seeded
-   into the index on normalize; derived aggregate/budget keys are
-   ensured here so externally-inserted names stay selectable. */
+/* Category list for pickers/filter/settings: exactly the index
+   categories (built-in starters are only seeded into an empty
+   dataset, never merged into real data); derived aggregate/budget
+   keys are ensured here so externally-inserted names stay
+   selectable. */
 function knownCategoryList() {
   for (const entry of Object.values(state.months || {})) {
     for (const key of Object.keys(entry.categoryExpenseBaseCents || {}))
@@ -359,6 +418,15 @@ function knownCategories() {
   return knownCategoryList().map((c) => c.name);
 }
 const ensureCategoryId = (name) => ensureCategoryIn(state, name);
+/* Default for a new transaction/recurring item: existing "Other" if
+   the data has one, else the first real category — never invent a
+   built-in category in someone's real list just by opening a form. */
+function defaultCategoryId() {
+  const other = findCategoryByNameIn(state, "Other");
+  if (other) return other.id;
+  const list = sortCategoryList(state.categories || []);
+  return list.length ? list[0].id : ensureCategoryId("Other");
+}
 const categoryNameById = (id) => categoryNameByIdIn(state, id);
 const txCategoryName = (t) => recordCategoryNameIn(state, t);
 const txCategoryId = (t, create) => recordCategoryIdIn(state, t, create);
@@ -488,7 +556,11 @@ function splitCombinedData(raw, rateLookup) {
   const src = JSON.parse(JSON.stringify(raw || {}));
   const holder = normalizeCategoriesIn({}, src.categories,
     src.nextCategoryId);
-  for (const name of CATEGORIES) ensureCategoryIn(holder, name);
+  // Starters only for a brand-new empty dataset/demo; imported real
+  // data keeps exactly its own categories.
+  maybeSeedBuiltinCategories(holder, CATEGORIES,
+    (src.transactions || []).length || (src.accounts || []).length ||
+    (src.budgets || []).length || (src.recurring || []).length);
   const convertRec = (rec) => {
     if (!rec) return rec;
     rec.categoryId = recordCategoryIdIn(holder, rec, true);
@@ -713,11 +785,14 @@ function normalizeIndex(raw) {
   s.months = s.months || {};
   s.nextTransactionId = s.nextTransactionId || 1;
   delete s.transactions;
-  // Categories: legacy name strings -> {id, name}; built-ins seeded
-  // with stable ids; aggregate keys rekeyed name -> id (in memory;
+  // Categories: legacy name strings -> {id, name}; built-in starters
+  // seeded ONLY into a brand-new empty dataset (never merged into
+  // real data); aggregate keys rekeyed name -> id (in memory;
   // persisted with the migration / next save, idempotent on reload).
   normalizeCategoriesIn(s, s.categories, s.nextCategoryId);
-  for (const name of CATEGORIES) ensureCategoryIn(s, name);
+  maybeSeedBuiltinCategories(s, CATEGORIES,
+    s.accounts.length || s.budgets.length || s.recurring.length ||
+    Object.values(s.months).some((e) => (e.count || 0) > 0));
   for (const rec of [...s.budgets, ...s.recurring]) {
     rec.categoryId = recordCategoryIdIn(s, rec, true);
     delete rec.category;
@@ -1248,6 +1323,8 @@ async function checkSaveConflicts(monthsToSave) {
           localNextCatId || 1);
         state.nextTransactionId = Math.max(state.nextTransactionId || 1,
           localNextId || 1);
+        if (state.categoryMigrationDone)
+          pruneUnusedBuiltinCategoriesIn(state, CATEGORIES);
         driveMeta = meta;
         lastSyncedIndexJson = remoteJson;
         renderAll();
@@ -1389,6 +1466,14 @@ async function loadFromDrive() {
   showApp();
   if (!state.categoryMigrationDone) {
     await runCategoryMigration();
+  }
+  // Remove built-in starter categories seeded by older builds that
+  // the source data never used (e.g. "Card payment"); used ones stay.
+  if (state.categoryMigrationDone &&
+      pruneUnusedBuiltinCategoriesIn(state, CATEGORIES)) {
+    indexDirty = true;
+    renderAll();
+    try { await saveToDrive(); } catch (e) { /* retried on next save */ }
   }
   ensureCurrentAndNextMonthFiles();
 }
@@ -2893,7 +2978,7 @@ function txForm(existing, prefillAccountId) {
   // keeps the transaction's own date. Saving sets the shared month
   // to the transaction's month and re-renders, staying in Register.
   const addDefaultDate = existing ? null : defaultTxDate();
-  const t = existing || {kind: "expense", date: addDefaultDate, categoryId: ensureCategoryId("Other"),
+  const t = existing || {kind: "expense", date: addDefaultDate, categoryId: defaultCategoryId(),
     accountId: (accountById(prefillAccountId) && prefillAccountId) ||
       (state.accounts[0] && state.accounts[0].id)};
   const acc = accountById(t.accountId) || state.accounts[0];
@@ -3083,7 +3168,7 @@ function reconcileForm(account) {
 function recurringForm(existing) {
   const r = existing || {kind: "expense", frequency: "monthly",
     currency: state.baseCurrency, nextDate: todayISO(),
-    categoryId: ensureCategoryId("Other"),
+    categoryId: defaultCategoryId(),
     accountId: state.accounts[0] && state.accounts[0].id, active: true};
   openForm(existing ? "Edit recurring item" : "Add recurring item", [
     {name: "name", label: "Name", value: r.name || "", required: true},
@@ -3669,6 +3754,7 @@ async function replaceAllData(raw) {
   const {index, monthsTx} = splitCombinedData(raw);
   const oldMonths = {...state.months};
   state = normalizeIndex(index);
+  pruneUnusedBuiltinCategoriesIn(state, CATEGORIES);
   for (const [mk, entry] of Object.entries(oldMonths)) {
     if (!monthsTx[mk] && entry.fileId) {
       // Month dropped by the import: keep an empty file + zeroed entry
