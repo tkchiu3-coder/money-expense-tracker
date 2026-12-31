@@ -1442,3 +1442,49 @@ html.bio-locked #signin-screen, html.bio-locked .banner {
   background: none; border: none; color: var(--muted);
   font-size: .9rem; text-decoration: underline;
 }
+
+/* Category combobox (2026-12-31): replaces the native datalist
+   (tiny corner triangle, matches-only list). Clear chevron like
+   the selects, full scrollable category list panel. */
+.cat-combo { position: relative; display: block; margin-top: .35rem; }
+#form-fields .cat-combo-input { margin-top: 0; padding-right: 2.75rem; }
+#form-fields .cat-combo-btn {
+  position: absolute; right: 0; top: 0; bottom: 0; width: 44px;
+  height: auto; min-height: 0; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  background: none; border: none; box-shadow: none;
+  color: var(--accent); cursor: pointer;
+}
+.cat-combo-btn svg { width: 16px; height: 16px; flex: none;
+  transition: transform .15s ease; }
+.cat-combo.open .cat-combo-btn svg { transform: rotate(180deg); }
+.cat-combo-panel {
+  position: absolute; left: 0; right: 0; top: calc(100% + 4px);
+  z-index: 30; display: block; padding: .35rem;
+  max-height: min(280px, 40vh); overflow-y: auto;
+  overscroll-behavior: contain; touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  background: var(--card); color: var(--text);
+  border: 1px solid var(--border); border-radius: 14px;
+  box-shadow: var(--shadow, 0 12px 32px rgba(0, 0, 0, .25));
+}
+.cat-combo.flip .cat-combo-panel { top: auto; bottom: calc(100% + 4px); }
+.cat-combo-item {
+  display: flex; align-items: center; gap: .5rem;
+  min-height: 44px; padding: .45rem .8rem; border-radius: 10px;
+  font-size: 1rem; font-weight: 400; color: var(--text);
+  cursor: pointer; overflow-wrap: anywhere;
+}
+.cat-combo-item.is-parent { font-weight: 650; }
+.cat-combo-item.is-sub { color: var(--muted); }
+.cat-combo-item:hover, .cat-combo-item.is-active {
+  background: var(--chip-default-bg, var(--banner-bg));
+  color: var(--chip-default-fg, var(--text));
+}
+.cat-combo-item.is-current { color: var(--accent); font-weight: 700; }
+.cat-combo-name { flex: 1 1 auto; min-width: 0; }
+.cat-combo-check { flex: none; color: var(--accent); font-weight: 700; }
+.cat-combo-empty {
+  padding: .7rem .8rem; color: var(--muted);
+  font-size: .92rem; font-weight: 400; overflow-wrap: anywhere;
+}

@@ -170,7 +170,7 @@ function knownCategories() {
   return mergeCategories(CATEGORIES, state.categories, derived);
 }
 
-/* Remember a category in the index so it stays in the filter/datalist
+/* Remember a category in the index so it stays in the filter/picker
    even if it is income-only or its transactions are later removed.
    persist() saves the index, so callers just persist as usual. */
 function rememberCategory(cat) {
@@ -2505,8 +2505,165 @@ function renderAll() {
 
 /* ---------------- forms ---------------- */
 
+/* Category combobox (2026-12-31): replaces the native datalist,
+   whose tiny corner triangle was easy to miss and which only ever
+   showed matches for the current text. Clicking the field or its
+   chevron opens the FULL category list (hierarchical order,
+   subcategories indented) in a scrollable panel; typing filters by
+   substring; a brand-new category can still be typed and saved
+   as-is. Used by the transaction and recurring forms. */
+/* cat-combo:start (pure helpers, unit-tested under node) */
+function filterCategories(cats, query) {
+  const q = String(query ?? "").trim().toLowerCase();
+  if (!q) return cats.slice();
+  return cats.filter((c) => c.toLowerCase().includes(q));
+}
+/* cat-combo:end */
+function wireCategoryCombos(form, dialog) {
+  form.querySelectorAll(".cat-combo").forEach((combo) => {
+    const input = combo.querySelector(".cat-combo-input");
+    const btn = combo.querySelector(".cat-combo-btn");
+    const panel = combo.querySelector(".cat-combo-panel");
+    const all = knownCategories();
+    let items = [];
+    let active = -1;
+    let suppressOpen = false; // choose() refocus/dispatch must not reopen
+    const isOpen = () => !panel.hidden;
+    const renderItems = () => {
+      const current = input.value.trim();
+      panel.innerHTML = items.length ? items.map((c, i) => {
+        const depth = c.split(":").length - 1;
+        const cls = "cat-combo-item" + (depth ? " is-sub" : " is-parent") +
+          (c === current ? " is-current" : "") +
+          (i === active ? " is-active" : "");
+        return `<div class="${cls}" role="option" id="cat-opt-${i}"` +
+          ` aria-selected="${c === current}" data-index="${i}"` +
+          ` style="padding-left:calc(.8rem + ${depth * 1.1}rem)">` +
+          `<span class="cat-combo-name">${esc(c)}</span>` +
+          (c === current ? `<span class="cat-combo-check">✓</span>` : "") +
+          `</div>`;
+      }).join("") :
+        `<div class="cat-combo-empty">No match — saving keeps ` +
+        `“${esc(input.value.trim())}” as a new category.</div>`;
+      input.setAttribute("aria-activedescendant",
+        active >= 0 ? "cat-opt-" + active : "");
+    };
+    const scrollActiveIntoView = () => {
+      const el = panel.querySelector(".is-active") ||
+        panel.querySelector(".is-current");
+      if (!el) { panel.scrollTop = 0; return; }
+      panel.scrollTop = Math.max(0,
+        el.offsetTop - panel.clientHeight / 2 + el.offsetHeight / 2);
+    };
+    const place = () => {
+      // Below the field, flipping above when the dialog bottom
+      // (Note + buttons, bottom-sheet on phones) leaves too little
+      // room; height clamps to the space actually available.
+      const r = input.getBoundingClientRect();
+      const d = dialog.getBoundingClientRect();
+      const desired = Math.min(280, window.innerHeight * 0.4);
+      const below = Math.min(d.bottom, window.innerHeight) - r.bottom - 10;
+      const above = r.top - Math.max(d.top, 0) - 10;
+      const flip = below < desired && above > below;
+      combo.classList.toggle("flip", flip);
+      panel.style.maxHeight =
+        Math.max(120, Math.min(desired, flip ? above : below)) + "px";
+    };
+    const open = (filterByText) => {
+      items = filterByText ? filterCategories(all, input.value)
+        : all.slice();
+      active = items.indexOf(input.value.trim());
+      panel.hidden = false;
+      combo.classList.add("open");
+      input.setAttribute("aria-expanded", "true");
+      renderItems();
+      place();
+      scrollActiveIntoView();
+    };
+    const close = () => {
+      panel.hidden = true;
+      combo.classList.remove("open");
+      input.setAttribute("aria-expanded", "false");
+      active = -1;
+    };
+    const choose = (i) => {
+      if (i < 0 || i >= items.length) return;
+      input.value = items[i];
+      suppressOpen = true;
+      input.dispatchEvent(new Event("input", {bubbles: true}));
+      input.dispatchEvent(new Event("change", {bubbles: true}));
+      input.focus({preventScroll: true});
+      suppressOpen = false;
+      close();
+    };
+    const setActive = (i) => {
+      if (!items.length) return;
+      active = (i + items.length) % items.length;
+      renderItems();
+      const el = panel.querySelector(".is-active");
+      if (el) {
+        if (el.offsetTop < panel.scrollTop)
+          panel.scrollTop = el.offsetTop;
+        else if (el.offsetTop + el.offsetHeight >
+                 panel.scrollTop + panel.clientHeight)
+          panel.scrollTop = el.offsetTop + el.offsetHeight -
+            panel.clientHeight;
+      }
+    };
+    input.addEventListener("focus", () => { if (!suppressOpen) open(false); });
+    input.addEventListener("click", () => { if (!isOpen()) open(false); });
+    input.addEventListener("input", () => { if (!suppressOpen) open(true); });
+    btn.addEventListener("pointerdown", (e) => e.preventDefault());
+    btn.addEventListener("click", (e) => {
+      e.preventDefault(); e.stopPropagation();
+      if (isOpen()) close();
+      else { input.focus({preventScroll: true}); open(false); }
+    });
+    panel.addEventListener("pointerdown", (e) => {
+      // Keep focus in the input (no blur/scroll jump); selection
+      // happens on click so touch scrolling the list still works.
+      if (e.target.closest(".cat-combo-item")) e.preventDefault();
+    });
+    panel.addEventListener("click", (e) => {
+      const el = e.target.closest(".cat-combo-item");
+      if (el) choose(Number(el.dataset.index));
+    });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if (!isOpen()) open(false);
+        else setActive(active + (e.key === "ArrowDown" ? 1 : -1));
+      } else if (e.key === "Enter" && isOpen() && active >= 0) {
+        e.preventDefault(); e.stopPropagation();
+        choose(active);
+      } else if (e.key === "Escape" && isOpen()) {
+        e.preventDefault(); e.stopPropagation();
+        close();
+      }
+    });
+    combo.addEventListener("focusout", (e) => {
+      if (!combo.contains(e.relatedTarget)) close();
+    });
+    const onDocPointer = (e) => {
+      if (isOpen() && !combo.contains(e.target)) close();
+    };
+    document.addEventListener("pointerdown", onDocPointer, true);
+    const onCancel = (e) => {
+      // Esc with the list open closes only the list, not the dialog.
+      if (isOpen()) { e.preventDefault(); close(); }
+    };
+    dialog.addEventListener("cancel", onCancel);
+    dialog.addEventListener("close", () => {
+      close();
+      document.removeEventListener("pointerdown", onDocPointer, true);
+      dialog.removeEventListener("cancel", onCancel);
+    }, {once: true});
+  });
+}
+
 /* fields: [{name,label,type,value,options,step,required,hint}] type:
-   text|number|date|month|select|textarea|checkbox ; datalist via list attr */
+   text|number|date|month|select|textarea|checkbox|category
+   (category = combobox with the full scrollable category list) */
 function openForm(title, fields, onSubmit, onOpen) {
   $("#form-title").textContent = title;
   $("#form-error").textContent = "";
@@ -2530,7 +2687,23 @@ function openForm(title, fields, onSubmit, onOpen) {
     const inputHtml = `<input name="${f.name}" type="${f.type || "text"}"
         value="${esc(f.value ?? "")}" ${f.step ? `step="${f.step}"` : ""}
         ${f.refillValue ? `data-refill="${esc(f.refillValue)}"` : ""}
-        ${f.list ? `list="${f.list}"` : ""} ${f.required ? "required" : ""}>`;
+        ${f.required ? "required" : ""}>`;
+    if (f.type === "category") {
+      // Custom combobox (wireCategoryCombos): text input + clear
+      // chevron button + full scrollable list panel. Free text is
+      // kept, so a new category can still be typed and saved.
+      return `<label${attrs}>${esc(f.label)}${f.hint ? ` <span class="hint">${esc(f.hint)}</span>` : ""}
+      <span class="cat-combo">
+        <input name="${f.name}" type="text" class="cat-combo-input"
+          value="${esc(f.value ?? "")}" autocomplete="off"
+          role="combobox" aria-expanded="false" aria-haspopup="listbox"
+          aria-controls="cat-combo-list" aria-autocomplete="list">
+        <button type="button" class="cat-combo-btn" tabindex="-1"
+          aria-label="Show all categories"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
+        <span class="cat-combo-panel" id="cat-combo-list" role="listbox"
+          aria-label="Categories" hidden></span>
+      </span></label>`;
+    }
     if (f.type === "date") {
       // Native date pickers offer Reset/Clear, which blanks the field;
       // a required date must never be blank, so offer Today instead
@@ -2553,10 +2726,10 @@ function openForm(title, fields, onSubmit, onOpen) {
       fieldsHtml += `<div class="form-row">${group.map(fieldHtml).join("")}</div>`;
     } else fieldsHtml += fieldHtml(f);
   }
-  $("#form-fields").innerHTML = fieldsHtml +
-    `<datalist id="category-list">${knownCategories().map((c) => `<option value="${esc(c)}">`).join("")}</datalist>`;
+  $("#form-fields").innerHTML = fieldsHtml;
   const dialog = $("#form-dialog");
   const form = $("#form");
+  wireCategoryCombos(form, dialog);
   // Date fields: cleared/reset -> field default (Add transaction:
   // picker-derived date; others: today), never blank; Today button
   // always jumps to the actual today.
@@ -2642,7 +2815,7 @@ function txForm(existing, prefillAccountId) {
     {name: "counterAmount", label: "Amount arriving in destination currency (blank = same)",
      type: "number", step: "0.01", hidden: t.kind !== "transfer",
      value: t.counterAmountCents != null ? t.counterAmountCents / 100 : ""},
-    {name: "category", label: "Category", value: t.category, list: "category-list"},
+    {name: "category", label: "Category", type: "category", value: t.category},
     {name: "note", label: "Note", value: t.note || ""}
   ], async (d) => {
     const account = accountById(Number(d.accountId));
@@ -2811,7 +2984,7 @@ function recurringForm(existing) {
      options: currencyOptions()},
     {name: "accountId", label: "Account", type: "select", value: r.accountId,
      options: accountOptions()},
-    {name: "category", label: "Category", value: r.category, list: "category-list"},
+    {name: "category", label: "Category", type: "category", value: r.category},
     {name: "frequency", label: "Frequency", type: "select", value: r.frequency,
      options: ["weekly", "monthly", "yearly"]},
     {name: "nextDate", label: "Next date", type: "date", value: r.nextDate, required: true},
