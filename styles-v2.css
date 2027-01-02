@@ -7,8 +7,8 @@
    chips, pastel icon chips, indigo gradient hero. System fonts only,
    no external assets.
    Functional layout invariants carried over from styles.css:
-   - Begin/End account columns fixed 150px desktop / 112px at
-     <=700px, shared by header, group subtotals and rows so they
+   - Begin/End account columns fixed 150px desktop / 94px at
+     <=700px, shared by header, rows so they
      align exactly.
    - Transactions paired rows nowrap, spanning the full content
      width so right edges align; Add buttons margin-left:auto so
@@ -353,8 +353,9 @@ dialog h2, #form-title { margin-top: 0; }
 }
 .row .amount.begin-end { font-weight: 650; line-height: 1.35; }
 .row .amount.begin-end .meta { font-weight: 400; }
-/* Fixed column widths so header, group subtotals and account rows
-   align exactly (150px desktop; 112px at <=700px below). */
+/* Fixed column widths so header and account rows align exactly
+   (150px desktop; 94px at <=700px below). Group header spans the
+   full row so its label+count never wraps. */
 .account-grid-row {
   display: grid; grid-template-columns: minmax(0, 1fr) 150px 150px;
   gap: .6rem; align-items: center; padding: .6rem .15rem;
@@ -364,7 +365,8 @@ dialog h2, #form-title { margin-top: 0; }
 .account-grid-row .title {
   font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.account-grid-row .meta { color: var(--muted); font-size: .82rem; }
+.account-grid-row .meta { color: var(--muted); font-size: .82rem;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .account-grid-row .amount { font-weight: 700; text-align: right; white-space: nowrap; }
 .account-grid-head {
   color: var(--muted); font-size: .76rem; font-weight: 700;
@@ -374,8 +376,13 @@ dialog h2, #form-title { margin-top: 0; }
 .account-group-head {
   background: transparent; margin-top: .7rem;
   border-bottom: 1px solid var(--border-strong);
+  grid-template-columns: minmax(0, 1fr);
 }
-.account-group-head .day-title { font-weight: 750; }
+.account-group-head .amount { display: none; }
+.account-group-head .day-title {
+  font-weight: 750; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis;
+}
 .account-grid-row:last-child,
 .swipe-wrap:last-child .account-grid-row { border-bottom: none; }
 .overview-accounts-head {
@@ -683,13 +690,14 @@ dialog h2, #form-title { margin-top: 0; }
 
 /* Day / account-group cards: one white card, header + flat rows
    inside separated by hairlines — no individual row card borders.
-   Small horizontal padding keeps the account grid wide: at 390px
-   the group-card inner width is 358 - 16 = 342px, so the title
-   column is 342 - 112 - 112 - 14.4 gaps - 11.2 row padding =
-   ~93px (wraps), Begin/End still fixed 112px and aligned. */
+   Small horizontal padding keeps the account grid wide. At 360px:
+   content 328 - card padding 12.8 - row padding 8 = 307.2, minus
+   Begin/End 94+94 and gaps 11.2 leaves a 108px name column
+   (~72px text after the 30px chip), enough for Cash.JPY/HSBC.Red
+   on one line; at 390px the name column is 138px. */
 .v2-day-card, .v2-group-card {
   background: var(--card); border-radius: 20px; box-shadow: var(--shadow-sm);
-  padding: .4rem .5rem; margin: 0 0 1rem;
+  padding: .4rem; margin: 0 0 1rem;
 }
 .v2-day-card .day-group-header {
   position: static; background: transparent; margin: 0;
@@ -710,7 +718,7 @@ dialog h2, #form-title { margin-top: 0; }
 .v2-day-card > .row:last-child,
 .v2-group-card > .row:last-child { border-bottom: none; }
 .v2-group-card .account-group-head { margin-top: 0; padding-inline: .35rem; }
-.v2-group-card .account-grid-row { padding-inline: .35rem; }
+.v2-group-card .account-grid-row { padding-inline: .25rem; }
 .v2-group-card .swipe-wrap .account-grid-row { background: var(--card); }
 .v2-day-card .empty, .v2-group-card .empty { padding: 1rem 0; }
 
@@ -811,15 +819,28 @@ body:has(#app[hidden]) .v2-more-backdrop { display: none; }
 
 /* ---------- Small screens ---------- */
 @media (max-width: 700px) {
-  /* Shared fixed Begin/End widths so every row aligns (auto widths
-     made each row ragged; 95px overflowed 7-figure balances).
-     112px fits a seven-figure balance at the smaller amount font below. */
+  /* Shared fixed Begin/End widths so every row aligns. 94px at
+     .73rem tabular fits -$1,234,567.89 (14 chars, ~85px) with room,
+     and returns 36px to the name column vs the old 112px columns. */
   .account-grid-row {
-    grid-template-columns: minmax(0, 1fr) 112px 112px; gap: .45rem;
+    grid-template-columns: minmax(0, 1fr) 94px 94px; gap: .35rem;
   }
-  .account-grid-row .amount { font-size: .78rem; letter-spacing: -.02em; }
-  .account-grid-row .title, .account-grid-row .day-title {
-    font-size: .92rem; white-space: normal; overflow-wrap: anywhere;
+  .account-grid-row.account-group-head {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .account-grid-row .amount {
+    font-size: .73rem; letter-spacing: -.03em;
+    font-variant-numeric: tabular-nums;
+  }
+  /* Names stay on one line (ellipsis for very long names, never a
+     mid-token wrap); approx/meta subline likewise one line. */
+  .account-grid-row .title {
+    font-size: .92rem; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .account-grid-row .meta {
+    font-size: .75rem; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   /* Bottom nav replaces the top pill tabs on phones. */
@@ -887,8 +908,13 @@ body:has(#app[hidden]) .v2-more-backdrop { display: none; }
   .row .amount { margin-right: auto; text-align: left; }
   .row:has(> .v2-icon-chip) .amount { margin-left: calc(40px + .75rem); }
   .day-group-header .day-totals { white-space: normal; }
-  .account-grid-row .title { white-space: normal; overflow: visible;
-    text-overflow: clip; overflow-wrap: anywhere; }
+  .account-grid-row .title { white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; }
+  /* Overview account rows: same one-line name/meta treatment. */
+  .v2-acct-group .row .title, .v2-acct-group .row .meta {
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    overflow-wrap: normal;
+  }
   th, td { padding: .5rem .45rem; font-size: .9rem; }
   .v2-donut { width: min(150px, 55vw); }
   .v2-hero { padding: 1.2rem 1.15rem; }
@@ -907,8 +933,8 @@ body:has(#app[hidden]) .v2-more-backdrop { display: none; }
 .v2-card .row { background: var(--card); box-shadow: none;
   border-radius: 0; margin: 0; padding: .7rem .2rem; }
 @media (max-width: 700px) {
-  /* Chip + name in the ~93px title column: smaller chip so names
-     wrap less; Begin/End columns stay fixed 112px. */
+  /* Chip + name in the name column: smaller chip leaves ~72px of
+     text at 360px, ~102px at 390px. */
   .v2-acct-name .v2-icon-chip { width: 30px; height: 30px;
     border-radius: 9px; font-size: .85rem; }
   .v2-acct-name { gap: .4rem; }
@@ -958,6 +984,7 @@ body:has(#app[hidden]) .v2-more-backdrop { display: none; }
 .v2-group-band .grow { flex: 1; min-width: 0; }
 .v2-group-band .day-title {
   font-weight: 800; font-size: 1.02rem; letter-spacing: .04em;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   text-transform: uppercase;
 }
 .v2-group-band .meta { color: inherit; opacity: .78; font-size: .85rem; }

@@ -183,8 +183,8 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
   .row .meta { overflow-wrap: anywhere; }
   .row .amount { margin-right: auto; text-align: left; }
   .day-group-header .day-totals { white-space: normal; }
-  .account-grid-row .title { white-space: normal; overflow: visible;
-    text-overflow: clip; overflow-wrap: anywhere; }
+  .account-grid-row .title { white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; }
   th, td { padding: .45rem .45rem; font-size: .9rem; }
 }
 
@@ -209,22 +209,33 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 }
 .account-grid-row .grow { min-width: 0; }
 .account-grid-row .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.account-grid-row .meta { color: var(--muted); font-size: .82rem; }
+.account-grid-row .meta { color: var(--muted); font-size: .82rem;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .account-grid-row .amount { font-weight: 650; text-align: right; white-space: nowrap; }
 .account-grid-head { color: var(--muted); font-size: .82rem; font-weight: 650;
   border-bottom: 2px solid var(--accent); padding-bottom: .3rem; }
 .account-group-head { background: var(--card); margin-top: .7rem;
-  border-bottom: 2px solid var(--accent); }
-.account-group-head .day-title { font-weight: 700; }
+  border-bottom: 2px solid var(--accent);
+  grid-template-columns: minmax(0, 1fr); }
+.account-group-head .amount { display: none; }
+.account-group-head .day-title { font-weight: 700; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 700px) {
-  /* Shared fixed Begin/End widths so every row aligns (auto widths
-     made each row ragged; 95px overflowed 7-figure balances).
-     112px fits a seven-figure balance at the smaller amount font below. */
-  .account-grid-row { grid-template-columns: minmax(0, 1fr) 112px 112px;
-    gap: .45rem; }
-  .account-grid-row .amount { font-size: .78rem; letter-spacing: -.02em; }
-  .account-grid-row .title, .account-grid-row .day-title {
-    font-size: .92rem; white-space: normal; overflow-wrap: anywhere; }
+  /* Shared fixed Begin/End widths so every row aligns. 94px at
+     .73rem tabular fits a seven-figure balance and returns space
+     to the name column. */
+  .account-grid-row { grid-template-columns: minmax(0, 1fr) 94px 94px;
+    gap: .35rem; }
+  .account-grid-row.account-group-head {
+    grid-template-columns: minmax(0, 1fr); }
+  .account-grid-row .amount { font-size: .73rem; letter-spacing: -.03em;
+    font-variant-numeric: tabular-nums; }
+  .account-grid-row .title {
+    font-size: .92rem; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; }
+  .account-grid-row .meta {
+    font-size: .75rem; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; }
 }
 
 .cf-chart-wrap { position: relative; }

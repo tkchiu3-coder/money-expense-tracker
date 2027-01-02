@@ -1,6 +1,6 @@
 "use strict";
 /* Build marker: must match window.__metBuild in index.html. */
-const MET_BUILD = "2026-12-31.6";
+const MET_BUILD = "2027-01-02.1";
 window.__metAppBuild = MET_BUILD;
 /* Self-heal index/JS version skew (one cached, one fresh — the
    usual reason force reload "didn't take"): reload once with a
@@ -1835,7 +1835,7 @@ function accountMonthRow(a, mk, isCurrent) {
   const baseEnd = toBaseCents(endCents, a.currency);
   const showBase = a.currency !== state.baseCurrency &&
     baseBegin !== null && baseEnd !== null && (beginCents || endCents);
-  const meta = [extra, showBase ? `≈ ${fmt(baseBegin)} → ${fmt(baseEnd)}` : ""]
+  const meta = [extra, showBase ? (baseBegin === baseEnd ? `≈ ${fmt(baseEnd)}` : `≈ ${fmt(baseBegin)} → ${fmt(baseEnd)}`) : ""]
     .filter(Boolean).join(" · ");
   return swipeWrap(`<div class="account-grid-row register-link swipe-inner"
       title="Open account register">
